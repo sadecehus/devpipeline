@@ -401,6 +401,20 @@ test('27. field report (bist-bot): a PARTIAL repair keeps its fix and its contra
   assert.ok(counts['architect'] >= 2)
 })
 
+test('29. field report (istanbul-reels R4/R5): an issue only the user can decide is parked, not re-planned every iteration', async () => {
+  const dir = newProject()
+  const prep = prepare(dir)
+  const { fakes, counts } = team({ bugFirstAttempt: true, partialRepair: true, architectNeedsInput: true })
+  const out = await runWorkflow('build-project.js', prep.workflow_args, fakes)
+  assert.equal(out.result.final_status, 'NEEDS_HUMAN_REVIEW', out.result.reason)
+  assert.match(out.result.reason, /waiting for your decision/)
+  const all = tasks(dir, prep.run_id)
+  assert.equal(all.filter(t => t.kind === 'contract').length, 1, 'the parked issue got one architect task, not one per iteration')
+  const events = readFileSync(join(dir, '.devpipeline', 'runs', prep.run_id, 'events.jsonl'), 'utf8')
+  assert.match(events, /AWAITING_USER/)
+  assert.ok(counts['architect'] >= 2)
+})
+
 test('28. field report (bist-bot TASK-004): an agent that returns its result but never writes the file is recovered', async () => {
   const dir = newProject()
   const prep = prepare(dir)

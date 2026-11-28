@@ -83,7 +83,7 @@ function q(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'" }
 // ------------------------------------------------------------ operator ----
 const OP_SCHEMA = { type: 'object', required: ['exit_code', 'output'], properties: { exit_code: { type: 'integer' }, output: { type: 'object' } } }
 
-const PROTOCOL = 3  // must equal PROTOCOL in scripts/devpipeline.py
+const PROTOCOL = 4  // must equal PROTOCOL in scripts/devpipeline.py
 let OP_SEQ = 0
 async function op(cmd, extra) {
   OP_SEQ++
@@ -270,6 +270,7 @@ function pickReady(tasks, filter, limit) {
   for (const t of sorted) {
     if (!filter(t) || t.status !== 'PENDING') continue
     if (t.deps.some(d => status[d] !== 'COMPLETED')) continue
+    if ((t.after || []).some(d => status[d] === 'PENDING' || status[d] === 'RUNNING')) continue // ordering only, never inherits failure
     const clash = picked.some(o => CONFLICTS.some(c => (c[0] === t.id && c[1] === o) || (c[1] === t.id && c[0] === o)))
     if (clash) continue
     picked.push(t.id)
@@ -389,7 +390,7 @@ function reviewPrompt(name, kind, fp) {
   return header(`REVIEW-${kind === 'code_review' ? 'CODE' : 'FINAL'}`, P().integration, path) + `\n
 Independent ${kind.replace('_', ' ')} of the integrated revision in ${P().integration} (base revision ${CTX.source.base_revision || 'n/a'}).
 Evidence: check reports, QA reports and issues in ${P().run_dir}/ (test-reports/, issues/, gates/), task results in agent-results/, original request ${P().request}.
-Write the verdict (schema review.schema.json, "kind": "${kind}") to ${path} with "source_fingerprint": "${fp}". Return {"status": <verdict status>, "summary": "..."}.`
+${Object.keys(CFG.waived_acceptance_criteria || {}).length ? `The user explicitly waived these acceptance criteria (do not verify or block on them; keep their honest matrix status, the report shows them as WAIVED): ${JSON.stringify(CFG.waived_acceptance_criteria)}\n` : ''}Write the verdict (schema review.schema.json, "kind": "${kind}") to ${path} with "source_fingerprint": "${fp}". Return {"status": <verdict status>, "summary": "..."}.`
 }
 
 async function verification(mode, label) {
@@ -530,7 +531,7 @@ async function runPipeline(mode) {
         tasks = await schedule(tasks, () => true)
       }
     }
-    const bad = tasks.filter(t => t.status !== 'COMPLETED' && !(t.kind === 'repair' && (t.status === 'FAILED' || t.status === 'CANCELLED' || t.status === 'BLOCKED')))
+    const bad = tasks.filter(t => t.status !== 'COMPLETED' && !((t.kind === 'repair' || t.kind === 'contract') && (t.status === 'FAILED' || t.status === 'CANCELLED' || t.status === 'BLOCKED')))
     if (bad.length) {
       const blocked = bad.some(t => t.status === 'BLOCKED')
       throw new StopRun(blocked ? 'BLOCKED' : 'NEEDS_HUMAN_REVIEW', `tasks not completed: ${bad.map(t => `${t.id}=${t.status}`).join(', ')}`)

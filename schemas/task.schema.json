@@ -63,6 +63,15 @@
           },
           "uniqueItems": true
         },
+        "after": {
+          "description": "Ordering only: wait until these tasks have finished in any state, but never inherit their failure (repair tasks wait for the contract task this way).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^TASK-[0-9]{3,}(-R[0-9]+)?$"
+          },
+          "uniqueItems": true
+        },
         "owned_paths": {
           "type": "array",
           "items": {

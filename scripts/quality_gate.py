@@ -154,9 +154,11 @@ def resolve_evidence(raw: str | None, bases: list[Path]) -> Path | None:
     return None
 
 
-def _evidence_ok(check: dict, bases: list[Path] | None = None) -> tuple[bool, str]:
+def _evidence_ok(check: dict, bases: list[Path] | None = None, ok_logs: set | None = None) -> tuple[bool, str]:
     if check.get("evidence_type") == "executed" and check["status"] == "PASS":
-        if check.get("exit_code") != 0:
+        # per-AC entries often point at the suite run that proved them: they share its exit code (INC-018)
+        shared = check.get("exit_code") is None and check.get("log_path") in (ok_logs or set())
+        if check.get("exit_code") != 0 and not shared:
             return False, "PASS without exit code 0"
         paths = [check.get("log_path")] + [a for a in check.get("artifacts", []) if isinstance(a, str)]
         if not any(resolve_evidence(x, bases or []) for x in paths):
@@ -232,9 +234,10 @@ def eval_report(g: dict, ctx: Context, open_issues: list[dict]) -> dict:
         return {"status": "ERROR", "reason": f"{kind} report contains no checks (no evidence)"}
     notes, statuses = [], []
     counted_pass = 0
+    ok_logs = {c.get("log_path") for c in rep["checks"] if c.get("exit_code") == 0 and c.get("log_path")}
     for c in rep["checks"]:
         st = c["status"]
-        ok, why = _evidence_ok(c, ctx.evidence_bases)
+        ok, why = _evidence_ok(c, ctx.evidence_bases, ok_logs)
         if not ok:
             st = "ERROR"
             notes.append(f"{c['name']}: {why}")
@@ -249,7 +252,7 @@ def eval_report(g: dict, ctx: Context, open_issues: list[dict]) -> dict:
                 notes.append(f"{c['name']}: live evaluation NOT_RUN (policy {policy}); mock results do not establish real model quality")
                 continue
         statuses.append(st)  # agents cannot mark their own checks optional
-        ran = c.get("exit_code") == 0 and any(resolve_evidence(x, ctx.evidence_bases) for x in [c.get("log_path")] + list(c.get("artifacts") or []))
+        ran = (c.get("exit_code") == 0 or (c.get("exit_code") is None and c.get("log_path") in ok_logs)) and any(resolve_evidence(x, ctx.evidence_bases) for x in [c.get("log_path")] + list(c.get("artifacts") or []))
         if st == "PASS" and (c.get("evidence_type", "executed") in ("executed", "observed", "static_analysis") or ran):
             counted_pass += 1  # a deterministic eval run against a fake model is labelled "mock" by agents, but it was executed
     for scanner in rep.get("scanners", []):
@@ -281,10 +284,12 @@ def eval_tasks(ctx: Context, issues: list[dict]) -> dict:
     """All tasks COMPLETED. A FAILED/BLOCKED repair or contract task does not block once none of its issues is still
     open: a repair is a means to resolve issues, and an issue fixed by another task (or vanished) needs no retry."""
     idir = ctx.rd / "issues"
-    still_open = {i["id"] for i in issues if i["status"] in ("OPEN", "IN_REPAIR", "PRE_EXISTING")}
+    # only blocking issues keep a failed repair relevant (a user-waived issue stays open but does not block)
+    still_open = {i["id"] for i in issues if i["status"] in ("OPEN", "IN_REPAIR", "PRE_EXISTING") and i.get("blocking", True)}
     for f in idir.glob("ISSUE-*.json"):
         try:
-            if read_json(f).get("status") in ("OPEN", "IN_REPAIR") and f.stem not in {i["id"] for i in issues}:
+            doc = read_json(f)
+            if doc.get("status") in ("OPEN", "IN_REPAIR") and doc.get("blocking", True) and f.stem not in {i["id"] for i in issues}:
                 still_open.add(f.stem)
         except DPError:
             continue
@@ -318,7 +323,19 @@ def eval_review(g: dict, ctx: Context) -> dict:
         return {"status": "NOT_RUN", "reason": f"{kind} reviewed a different revision (stale)"}
     if rv["approved"] and rv["status"] == "APPROVED" and not rv["blocking_issues"]:
         return {"status": "PASS", "reason": f"{kind} approved", "evidence": [str(f)]}
+    waived = _waived(ctx)
+    if kind == "final_review" and rv["blocking_issues"] and all(_only_waived(i, waived) for i in rv["blocking_issues"]):
+        return {"status": "PASS", "reason": f"{kind}: only user-waived acceptance criteria block ({sorted(waived)})", "evidence": [str(f)]}
     return {"status": "FAIL", "reason": f"{kind}: {rv['status']} with {len(rv['blocking_issues'])} blocking issue(s)", "evidence": [str(f)]}
+
+
+def _waived(ctx: Context) -> dict:
+    return dict(ctx.cfg.get("waived_acceptance_criteria") or {})
+
+
+def _only_waived(issue: dict, waived: dict) -> bool:
+    acs = set(issue.get("acceptance_criteria") or [])
+    return bool(acs) and acs <= set(waived)
 
 
 def eval_coverage(ctx: Context) -> dict:
@@ -330,12 +347,14 @@ def eval_coverage(ctx: Context) -> dict:
     if not fr or fr[1].get("_invalid"):
         return {"status": "NOT_RUN", "reason": "final review acceptance matrix missing" + (f"; uncovered: {missing}" if missing else "")}
     matrix = {row["ac_id"]: row["status"] for row in fr[1].get("acceptance_matrix", [])}
+    waived = _waived(ctx)
     unverified = [ac["id"] for r in ctx.requirements["requirements"] if r["priority"] == "must"
-                  for ac in r["acceptance_criteria"] if matrix.get(ac["id"]) != "VERIFIED"]
+                  for ac in r["acceptance_criteria"] if matrix.get(ac["id"]) != "VERIFIED" and ac["id"] not in waived]
+    note = f"; waived by the user (not verified): {sorted(waived)}" if waived else ""
     if fr[1].get("source_fingerprint") != ctx.code_fp:
         return {"status": "NOT_RUN", "reason": "acceptance matrix refers to a stale revision"}
     if missing or unverified:
-        return {"status": "FAIL", "reason": f"requirements without completed task: {missing}; must ACs not VERIFIED: {unverified}"}
+        return {"status": "FAIL", "reason": f"requirements without completed task: {missing}; must ACs not VERIFIED: {unverified}{note}"}
     return {"status": "PASS", "reason": "all must/should requirements implemented and must ACs verified"}
 
 
@@ -505,6 +524,10 @@ def collect_observations(ctx: Context, gate_results: dict) -> tuple[list[dict], 
             obs.append({"source_ref": f"gate:{gid}", "source_agent": "pipeline-operator", "category": "documentation", "severity": "medium",
                         "check_name": gid, "title": "Documentation gate failed", "description": res["reason"], "blocking": True,
                         "assigned_agent": "technical-writer"})
+    waived = _waived(ctx)
+    for o in obs:  # the user waived every criterion this issue is about: it stays visible but no longer blocks
+        if o.get("blocking") and _only_waived(o, waived):
+            o["blocking"] = False
     return obs, fresh
 
 

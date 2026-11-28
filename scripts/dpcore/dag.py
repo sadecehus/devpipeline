@@ -195,6 +195,8 @@ def ready_tasks(tasks: list[dict], conflicts: list[list[str]], limit: int) -> li
             continue
         if any(status.get(d) != "COMPLETED" for d in t.get("dependencies", [])):
             continue
+        if any(status.get(d) in ("PENDING", "RUNNING") for d in t.get("after", [])):
+            continue  # ordering only: a failed/blocked `after` task does not block this one
         clash = any(sorted([t["id"], o]) in conflicts for o in picked + list(running))
         if clash:
             continue

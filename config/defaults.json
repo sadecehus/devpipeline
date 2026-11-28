@@ -18,6 +18,7 @@
   "gates": {},
   "agents": {},
   "live_ai_evaluation": "optional",
+  "waived_acceptance_criteria": {},
   "viewports": [
     "390x844",
     "768x1024",

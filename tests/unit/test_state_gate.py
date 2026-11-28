@@ -248,6 +248,18 @@ class GateTests(unittest.TestCase):
             with sm.mutate(f.project, f.run) as m:
                 m["counters"]["repair_iterations"] = it
             f.checks(); f.qa(); f.final(); f.gate()
+        self.assertFalse(dp.op_plan_repair(f.project, f.run, 3)["stop"], "repairs that never ran (attempt 0) are not 'no progress'")
+        tasks = read_json(f.rd / "tasks.json")["tasks"]
+        for t in tasks:
+            if t.get("kind") == "repair":
+                t["attempt"], t["status"] = 1, "COMPLETED"
+        tasks = [t for t in tasks if t.get("repair_iteration") != 3]
+        for n, t in enumerate([t for t in tasks if t.get("kind") == "repair"]):
+            t["repair_iteration"] = n + 1  # one tried repair in iteration 1 and one in iteration 2
+        if len([t for t in tasks if t.get("kind") == "repair"]) < 2:
+            extra = dict(next(t for t in tasks if t.get("kind") == "repair"), id="TASK-921-R2", repair_iteration=2)
+            tasks.append(extra)
+        write(f.rd / "tasks.json", {"tasks": tasks})
         stop = dp.op_plan_repair(f.project, f.run, 3)
         self.assertTrue(stop["stop"])
         self.assertIn("no progress", stop["reason"])

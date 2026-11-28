@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from pathlib import Path
 from typing import Any
 
@@ -93,6 +94,9 @@ def validate_config(cfg: dict) -> list[str]:
         for name in cfg.get(section, {}):
             if name not in agents:
                 errors.append(f"{section}: unknown agent '{name}'")
+    for ac in cfg.get("waived_acceptance_criteria") or {}:
+        if not re.fullmatch(r"AC-[0-9]{3,}", str(ac)):
+            errors.append(f"waived_acceptance_criteria: '{ac}' is not an acceptance criterion id (AC-NNN)")
     gate_ids = {g["id"] for g in gates_config()["gates"]}
     for gid in cfg.get("gates", {}):
         if gid not in gate_ids:

@@ -29,7 +29,8 @@ User input: $ARGUMENTS
 
 ## Notes
 - Within the same Claude Code session you can alternatively resume a paused/killed workflow run natively from `/workflows`; the DevPipeline resume above also works across sessions because state lives in `.devpipeline/`.
-- Raising limits: edit `.devpipeline/config.json` → `"overrides": {"max_agent_calls": 120}` (validated against `config.schema.json`), or add `--overrides-json '{"max_agent_calls": 120}'` to the resume command. Resume re-reads limits and routing every time and reports them in `config_changes`; if the budget is still spent it refuses with `ok: false` and starts nothing — tell the user which limit to raise.
+- Raising limits: edit `.devpipeline/config.json` → `"overrides": {"max_agent_calls": 120}` (validated against `config.schema.json`), or add `--overrides-json '{"max_agent_calls": 120}'` to the resume command. Resume re-reads limits and routing every time and reports them in `config_changes`; if the budget is still spent it refuses with `ok: false` and starts nothing — tell the user which limit to raise. A `warnings` entry about `max_repair_iterations` means the resume can only re-verify; offer to raise it.
+- A run that stopped with "waiting for your decision" needs the user's answer before resuming: supply what was asked, or waive the criterion with `--overrides-json '{"waived_acceptance_criteria": {"AC-004": "<user's reason>"}}'` (only when the user says so; never waive on your own). `awaiting_user_cleared` lists the issues that are planned again.
 - Answers are stored as approvals in the run manifest; the Product Analyst re-runs with them and removes resolved questions.
 - Interrupted runs (session closed mid-phase) are first moved to BLOCKED with reason "interrupted", then resumed.
 - Evidence produced before an external change is invalidated by fingerprint, never reused.

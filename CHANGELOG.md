@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.8 — 2026-11-28
+### Fixed (istanbul-reels: 5 repair iterations, the same 3 blockers every time)
+- **One user decision froze every repair.** Repair tasks depended on the iteration's Software Architect task. When it answered NEEDS_INPUT (AC-004 needs credentials and cost approval), every repair became "dependency failed": the sandbox-probe repair and the accepted CC-R3-001 change never ran in R4 or R5. Repairs now wait for the architect (`after`, ordering only) and still run when it is blocked. Protocol 4.
+- **Issues only the user can decide were re-planned every iteration.** A NEEDS_INPUT answer parks its issues (`AWAITING_USER`). The next plan skips them, and when nothing else is left it stops with "waiting for your decision", naming the options. A resume clears the parking, because the resume is the user's answer.
+- **The user can waive an acceptance criterion**: `"waived_acceptance_criteria": {"AC-004": "<reason>"}` in `.devpipeline/config.json` overrides (or `resume --overrides-json`). Waived criteria no longer block coverage, final review or open issues. The report shows them as `WAIVED`, never as verified. The final reviewer is told about them.
+- **browser_qa ERROR on proven journeys**: per-AC entries that point at the suite log (`exit_code` absent) were "PASS without exit code 0" even though the suite entry with the same log had exit 0. They now share it. A PASS that names no executed run is still rejected.
+- **A resume after a BLOCKED contract task stopped at once** ("tasks not completed"). Failed or blocked contract tasks are judged by their issues, like repair tasks.
+- **"No progress" counted repairs that never ran.** An issue whose repair was blocked (attempt 0) was skipped as stalled; only iterations in which a repair actually ran for it count now.
+- Resume warns when the repair budget is already spent: it can re-verify but cannot repair until `max_repair_iterations` is raised.
+
 ## 0.1.7 — 2026-11-28
 ### Fixed (istanbul-reels resume review: blockers no repair could clear)
 - Check tools that rewrite tracked files (Next.js `next-env.d.ts` differs between `next dev` and `next build`) made every check report stale (fingerprint taken before the build) and every QA step raised a new blocking "outside allowed paths" issue. The runner now restores what the check tools changed; QA/docs commits revert out-of-scope edits and report them (`OWNERSHIP_REVERTED`) instead of blocking.

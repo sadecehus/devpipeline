@@ -87,7 +87,10 @@ export function team(opts = {}) {
     'product-analyst': async (p, o, info) => { bump('analyst'); w(join(info.project, '.devpipeline', 'requirements.json'), requirements(opts)); w(join(info.project, '.devpipeline', 'PRD.md'), '# PRD\n'); return result(info, 'product-analyst', 'COMPLETED', []) },
     'software-architect': async (p, o, info) => {
       bump('architect')
-      if (info.taskId && info.taskId.startsWith('TASK-')) return result(info, 'software-architect', 'COMPLETED', [])
+      if (info.taskId && info.taskId.startsWith('TASK-')) {
+        if (opts.architectNeedsInput) return result(info, 'software-architect', 'NEEDS_INPUT', [], { blockers: ['only the user can approve this change (istanbul-reels AC-004)'] })
+        return result(info, 'software-architect', 'COMPLETED', [])
+      }
       const { arch, tasks } = plan(opts)
       w(join(info.project, '.devpipeline', 'architecture.json'), arch)
       w(join(info.project, '.devpipeline', 'tasks.json'), tasks)

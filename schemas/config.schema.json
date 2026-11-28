@@ -134,6 +134,14 @@
         "disabled"
       ]
     },
+    "waived_acceptance_criteria": {
+      "description": "Acceptance criteria the user explicitly waived, with the reason. They are reported as WAIVED (never as verified) and do not block completion.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 3
+      }
+    },
     "viewports": {
       "type": "array",
       "items": {

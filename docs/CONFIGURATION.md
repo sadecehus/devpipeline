@@ -54,10 +54,11 @@ Validate with `python3 scripts/validate_config.py --project <dir>`.
 | `auto_accept_assumptions` | accept blocking questions that have `default_if_unanswered` |
 | `block_on_preexisting_failures` | reserved; pre-existing failures already prevent COMPLETED (they end as NEEDS_HUMAN_REVIEW) |
 | `live_ai_evaluation` | `optional` (NOT_RUN reported) or `mandatory` (NOT_RUN → BLOCKED) |
+| `waived_acceptance_criteria` | `{"AC-004": "<reason>"}`: criteria the user explicitly waives. They do not block completion and are reported as `WAIVED`, never as verified |
 | `gates.<id>` | `mandatory` / `optional` / `disabled` — a requirement AC whose verification method maps to a gate forces it mandatory |
 | `agents.<name>` | `required` / `disabled` — locked agents cannot be disabled |
 
-Limits and routing (`max_*`, `check_timeout_seconds`, `live_ai_evaluation`, `auto_accept_assumptions`, `model_routing`, `effort_routing`)
+Limits and routing (`max_*`, `check_timeout_seconds`, `live_ai_evaluation`, `auto_accept_assumptions`, `model_routing`, `effort_routing`, `waived_acceptance_criteria`)
 are **re-read on every resume**, so raising `max_agent_calls` here and running `/devpipeline:resume-project` continues a
 BUDGET_EXHAUSTED run. Gate levels, agents and the profile stay as planned for the run.
 

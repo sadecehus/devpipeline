@@ -27,7 +27,7 @@ def _opt(path: Path):
         return None
 
 
-def classify(req: dict | None, tasks: list[dict], final_review: dict | None, gate_fp: str | None) -> list[dict]:
+def classify(req: dict | None, tasks: list[dict], final_review: dict | None, gate_fp: str | None, waived: dict | None = None) -> list[dict]:
     rows = []
     if not req:
         return rows
@@ -35,6 +35,9 @@ def classify(req: dict | None, tasks: list[dict], final_review: dict | None, gat
     fresh = final_review and gate_fp and final_review.get("source_fingerprint") == gate_fp
     if final_review:
         matrix = {r["ac_id"]: r["status"] for r in final_review.get("acceptance_matrix", [])}
+    for ac in waived or {}:
+        if matrix.get(ac) != "VERIFIED":
+            matrix[ac] = "WAIVED"
     for r in req["requirements"]:
         ts = [t for t in tasks if r["id"] in t.get("requirements", [])]
         acs = [ac["id"] for ac in r["acceptance_criteria"]]
@@ -65,7 +68,7 @@ def generate(project: Path, run_id: str) -> str:
     reports = {f.stem: _opt(f) for f in sorted((rd / "test-reports").glob("*.json"))}
     issues = [_opt(f) for f in sorted((rd / "issues").glob("ISSUE-*.json"))]
     status = m.get("final_status") or m["phase"]
-    rows = classify(req, tasks, fr, gate.get("code_fingerprint") if gate else None)
+    rows = classify(req, tasks, fr, gate.get("code_fingerprint") if gate else None, m["config"].get("waived_acceptance_criteria"))
     L: list[str] = []
     title = (req or {}).get("project_title") or Path(m["project_dir"]).name
     L += [f"# DevPipeline run report — {title}", "",
@@ -100,7 +103,7 @@ def generate(project: Path, run_id: str) -> str:
         L.append(f"| {r['id']} {r['title']} | {r['priority']} | {r['state']} | " + ", ".join(f"{a}:{s}" for a, s in r["acs"]) + " |")
     if not rows:
         L.append("| — | — | — | no requirements recorded |")
-    L += ["", "States: VERIFIED = final reviewer verified all ACs on the current revision; IMPLEMENTED_UNVERIFIED = a completed task covers it but verification is missing/stale; MISSING; BLOCKED.", ""]
+    L += ["", "States: VERIFIED = final reviewer verified all ACs on the current revision; IMPLEMENTED_UNVERIFIED = a completed task covers it but verification is missing/stale; MISSING; BLOCKED. AC state WAIVED = the user waived it (`waived_acceptance_criteria`); it is not verified.", ""]
     L += ["## Implemented features", ""]
     L += [f"- **{r['id']} {r['title']}** — {r['state'].replace('_', ' ').lower()}" for r in rows] or ["- none recorded"]
     L += ["", "## Tasks", "", "| Task | Agent | Status | Attempts | Note |", "|---|---|---|---|---|"]

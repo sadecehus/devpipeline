@@ -49,7 +49,7 @@ import worktree_manager as wm  # noqa: E402
 QA_KINDS = cfgmod.qa_kinds()
 # Bump when the JSON contract between workflows/*.js and these helpers changes. The plugin is read
 # from its folder, so helpers can be newer than a workflow that is already running.
-PROTOCOL = 3  # single source: config/agent-registry.json report_kind
+PROTOCOL = 4  # single source: config/agent-registry.json report_kind
 DOC_SCOPE = ["*.md", "**/*.md", "docs/", ".env.example", "LICENSE"]
 PLANNING_FILES = ["requirements.json", "PRD.md", "architecture.json", "ARCHITECTURE.md", "tasks.json", "adr/", "contracts/",
                   "acceptance-matrix.md", "contract-changes.json"]
@@ -80,7 +80,7 @@ def save_tasks(project: Path, run_id: str, tasks: list[dict]) -> None:
 def compact(t: dict) -> dict:
     """What the workflow needs for scheduling — no free text (titles stay in tasks.json)."""
     return {"id": t["id"], "agent": t["agent"], "kind": t.get("kind", "implementation"),
-            "deps": t.get("dependencies", []), "status": t["status"], "attempt": t["attempt"]}
+            "deps": t.get("dependencies", []), "after": t.get("after", []), "status": t["status"], "attempt": t["attempt"]}
 
 
 def active_path(project: Path) -> Path:
@@ -236,7 +236,7 @@ def cmd_prepare(a) -> dict:
 # Gate levels, agents and the profile stay as planned: changing them mid-run would change what "done" means.
 REFRESHABLE = ("max_agent_calls", "max_operator_calls", "max_repair_iterations", "max_task_retries", "max_no_progress_iterations",
                "max_parallel_agents", "max_check_wait_minutes", "max_runtime_minutes", "check_timeout_seconds", "max_output_tokens",
-               "live_ai_evaluation", "auto_accept_assumptions", "model_routing", "effort_routing")
+               "live_ai_evaluation", "auto_accept_assumptions", "model_routing", "effort_routing", "waived_acceptance_criteria")
 COUNTER_LIMITS = {"agent_calls": "max_agent_calls", "operator_calls": "max_operator_calls"}
 
 
@@ -279,6 +279,15 @@ def cmd_resume(a) -> dict:
                 "--overrides-json) and resume again; nothing was started"}
     with sm.mutate(project, chk["run_id"]) as mm:
         mm["resumed_at"] = now_iso()  # max_runtime_minutes counts from the latest (re)start, not from the first prepare
+        # a resume is the user's answer: issues parked for their decision are planned again (once more at most)
+        cleared = sorted(v["issue_id"] for v in (mm.pop("awaiting_user", None) or {}).values())
+    if cleared:
+        chk["awaiting_user_cleared"] = cleared
+        sm.event(project, chk["run_id"], "AWAITING_USER_CLEARED", detail=", ".join(cleared)[:300])
+    if m["counters"].get("repair_iterations", 0) >= m["config"]["max_repair_iterations"]:
+        chk.setdefault("warnings", []).append(
+            f"repair budget spent ({m['counters']['repair_iterations']}/{m['config']['max_repair_iterations']}): this resume re-verifies "
+            "but cannot repair; raise \"max_repair_iterations\" (config.json overrides or --overrides-json) to allow more repairs")
     if a.approve_note is not None and m["phase"] == "AWAITING_APPROVAL":
         sm.approve(project, chk["run_id"], a.approve_note or "approved by user")
     if a.retry_failed:
@@ -332,7 +341,8 @@ def op_context(project: Path, run_id: str) -> dict:
     cfg = m["config"]
     keep = ["profile", "max_parallel_agents", "max_check_wait_minutes", "max_agent_calls", "max_operator_calls", "max_repair_iterations",
             "max_task_retries", "max_no_progress_iterations", "max_output_tokens", "require_plan_approval",
-            "auto_accept_assumptions", "live_ai_evaluation", "viewports", "model_routing", "effort_routing"]
+            "auto_accept_assumptions", "live_ai_evaluation", "viewports", "model_routing", "effort_routing",
+            "waived_acceptance_criteria"]
     tasks = load_tasks(project, run_id)
     rd = sm.run_dir(project, run_id)
     return {"ok": True, "run_id": run_id, "mode": m["mode"], "project_mode": m["project_mode"], "phase": m["phase"],
@@ -655,6 +665,8 @@ def op_finish_tasks(project: Path, run_id: str, ids: list[str], returned: dict) 
         elif result["status"] in ("BLOCKED", "NEEDS_INPUT"):
             status = "BLOCKED"
             errors.append("agent reported " + result["status"] + ": " + "; ".join(result.get("blockers", []))[:300])
+            if result["status"] == "NEEDS_INPUT" and t.get("issue_ids"):
+                park_for_user(project, run_id, t, "; ".join(result.get("blockers", [])) or result.get("summary", ""))
         elif result["status"] != "COMPLETED":
             status = "FAILED"
             errors.append(f"agent reported {result['status']}")
@@ -909,6 +921,19 @@ def op_validate_reports(project: Path, run_id: str, expect: list[str]) -> dict:
             "code_fingerprint": fps["code"], "prod_fingerprint": fps["prod"]}
 
 
+def park_for_user(project: Path, run_id: str, t: dict, reason: str) -> None:
+    """A repair/contract agent answered NEEDS_INPUT: its issues wait for the user instead of being re-planned (INC-018)."""
+    rd = sm.run_dir(project, run_id)
+    with sm.mutate(project, run_id) as mm:
+        parked = mm.setdefault("awaiting_user", {})
+        for iid in t["issue_ids"]:
+            f = rd / "issues" / f"{iid}.json"
+            fp = read_json(f).get("fingerprint") if f.exists() else None
+            if fp:
+                parked[fp] = {"issue_id": iid, "task_id": t["id"], "reason": str(reason)[:400]}
+    sm.event(project, run_id, "AWAITING_USER", agent=t["agent"], task_id=t["id"], detail=", ".join(t["issue_ids"])[:300])
+
+
 def op_plan_repair(project: Path, run_id: str, iteration: int) -> dict:
     m = sm.load_manifest(project, run_id)
     cfg = m["config"]
@@ -939,8 +964,26 @@ def op_plan_repair(project: Path, run_id: str, iteration: int) -> dict:
                           + ", ".join(unsafe[-1]["files"][:8]) + "); review it, then resume"}
     hist = m.get("issue_history", {})
     stalled_fps = issuemod.stalled(hist, [i["fingerprint"] for i in issues], iteration - 1, cfg["max_no_progress_iterations"])
+    # "no progress" needs repairs that actually ran: an issue whose repair was blocked behind another task (attempt 0)
+    # was never tried and is not stalled (INC-018: CC-R3-001 was skipped after two blocked iterations)
+    tried: dict[str, set] = {}
+    for t in load_tasks(project, run_id):
+        if t.get("kind") in ("repair", "contract") and t.get("attempt", 0) > 0:
+            for iid in t.get("issue_ids", []):
+                tried.setdefault(iid, set()).add(t.get("repair_iteration"))
+    stalled_fps = {i["fingerprint"] for i in issues if i["fingerprint"] in stalled_fps
+                   and len(tried.get(i["id"], set())) >= cfg["max_no_progress_iterations"]}
     # documentation is regenerated by the workflow's DOCUMENTING stage once code gates pass
     issues = [i for i in issues if i["category"] != "documentation"]
+    parked = m.get("awaiting_user", {})
+    waiting = [i for i in issues if i.get("fingerprint") in parked]
+    issues = [i for i in issues if i.get("fingerprint") not in parked]
+    if waiting and not issues:
+        return {"ok": True, "stop": True, "status": "NEEDS_HUMAN_REVIEW", "repair_tasks": [], "awaiting_user": [i["id"] for i in waiting],
+                "reason": "waiting for your decision (no agent can resolve these): "
+                          + " | ".join(f"{i['id']}: {parked[i['fingerprint']]['reason'][:300]}" for i in waiting)[:900]
+                          + " — decide (e.g. supply what is asked, or waive the criterion via \"waived_acceptance_criteria\" in "
+                            ".devpipeline/config.json overrides), then resume"}
     actionable = [i for i in issues if i["fingerprint"] not in stalled_fps]
     if issues and not actionable:
         with sm.mutate(project, run_id) as mm:
@@ -990,7 +1033,9 @@ def op_plan_repair(project: Path, run_id: str, iteration: int) -> dict:
         new_tasks.append({"id": f"TASK-{base_num + n:03d}-R{iteration}", "agent": agent,
                           "title": f"Repair {len(items)} issue(s) (iteration {iteration})", "kind": "repair",
                           "requirements": sorted({r for i in items for r in i.get("requirement_ids", [])}),
-                          "dependencies": [arch_task_id] if arch_task_id else [], "owned_paths": owned,
+                          # `after`, not `dependencies`: the repair waits for the architect's decision but still runs
+                          # when the architect is blocked (e.g. waiting for a user decision on an unrelated issue, INC-018)
+                          "dependencies": [], "after": [arch_task_id] if arch_task_id else [], "owned_paths": owned,
                           "shared_paths": sorted({p for t in tasks if t["agent"] == agent for p in t.get("shared_paths", [])}),
                           "acceptance_criteria": sorted({a for i in items for a in i.get("acceptance_criteria", [])}),
                           "status": "PENDING", "attempt": 0, "issue_ids": [i["id"] for i in items], "repair_iteration": iteration,
@@ -1020,6 +1065,7 @@ def op_plan_repair(project: Path, run_id: str, iteration: int) -> dict:
     sm.event(project, run_id, "REPAIR_STARTED", detail=f"iteration {iteration}: {len(new_tasks)} task(s) for {len(actionable)} issue(s)")
     qa_rerun = sorted({a for a in selected if a in QA_KINDS})
     return {"ok": True, "stop": False, "iteration": iteration, "repair_tasks": [compact(t) for t in new_tasks],
+            "awaiting_user": [i["id"] for i in waiting],
             "conflicts": chk["conflicts"], "stalled": [i["id"] for i in issues if i["fingerprint"] in stalled_fps],
             "qa_rerun": qa_rerun,
             "code_review": "code-reviewer" in selected}
