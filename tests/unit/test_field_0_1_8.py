@@ -20,7 +20,7 @@ def architect_issue(f, iid="ISSUE-090", acs=("AC-002",), fp="fp-live-eval"):
     with sm.mutate(f.project, f.run) as m:
         m["selected_agents"].append({"agent": "software-architect", "reason": "t"})
     issue = {"id": iid, "source_agent": "final-reviewer", "title": "AC-002 needs a live evaluation", "description": "needs credentials and cost approval",
-             "severity": "medium", "category": "requirements", "assigned_agent": "software-architect", "blocking": True, "status": "OPEN",
+             "severity": "high", "category": "requirements", "assigned_agent": "software-architect", "blocking": True, "status": "OPEN",
              "requirement_ids": ["REQ-001"], "acceptance_criteria": list(acs), "affected_files": []}
     rv = read_json(f.rd / "reviews/final_review.json")
     rv.update({"approved": False, "status": "BLOCKED", "blocking_issues": [issue]})

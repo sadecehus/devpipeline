@@ -45,7 +45,9 @@ Validate with `python3 scripts/validate_config.py --project <dir>`.
 | `max_parallel_agents` (1–16) | max concurrently writing tasks per wave (QA fan-out also bounded by Claude Code's own cap) |
 | `max_agent_calls` | hard cap on specialist agent calls per run → BUDGET_EXHAUSTED |
 | `max_operator_calls` | hard cap on relay calls |
-| `max_repair_iterations` | correction rounds after initial verification |
+| `max_repair_iterations` | correction rounds after initial verification (balanced 3, strict 5). A round that only re-verifies, with no code change, is allowed once; a second one stops |
+| `repair_reverification` | `targeted` (balanced/fast) or `full` (strict). Targeted: after a repair, only QA agents whose mandatory gate failed, whose findings are being repaired or whose field the repair touched re-run (a frontend repair re-runs browser QA, a backend fix does not). The others keep their last PASS report as `carried over`. The check runner re-runs every check on every revision either way, and an external change re-runs everyone |
+| `blocking_min_severity` | `high` (balanced/fast) or `medium` (strict): agent findings (reviews, QA reports) below it never block. They are listed in the report as follow-ups. Failing deterministic checks always block |
 | `max_task_retries` | extra attempts for a failed task (invalid/missing result, ownership violation) |
 | `max_no_progress_iterations` | consecutive iterations an issue fingerprint may survive before NEEDS_HUMAN_REVIEW |
 | `max_check_wait_minutes` | total time the workflow waits for one check run (detached job, waited in ≤ 9 min slices) |
@@ -58,7 +60,7 @@ Validate with `python3 scripts/validate_config.py --project <dir>`.
 | `gates.<id>` | `mandatory` / `optional` / `disabled` — a requirement AC whose verification method maps to a gate forces it mandatory |
 | `agents.<name>` | `required` / `disabled` — locked agents cannot be disabled |
 
-Limits and routing (`max_*`, `check_timeout_seconds`, `live_ai_evaluation`, `auto_accept_assumptions`, `model_routing`, `effort_routing`, `waived_acceptance_criteria`)
+Limits and routing (`max_*`, `check_timeout_seconds`, `live_ai_evaluation`, `auto_accept_assumptions`, `model_routing`, `effort_routing`, `waived_acceptance_criteria`, `blocking_min_severity`, `repair_reverification`)
 are **re-read on every resume**, so raising `max_agent_calls` here and running `/devpipeline:resume-project` continues a
 BUDGET_EXHAUSTED run. Gate levels, agents and the profile stay as planned for the run.
 

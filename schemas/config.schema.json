@@ -134,6 +134,8 @@
         "disabled"
       ]
     },
+    "blocking_min_severity": {"enum": ["critical", "high", "medium", "low"], "description": "Agent findings (reviews, QA reports) below this severity never block; they are reported as follow-ups. Deterministic check failures always block."},
+    "repair_reverification": {"enum": ["targeted", "full"], "description": "targeted: after a repair only the QA agents whose gate failed, whose findings are repaired or whose field the repair touched re-run (the check runner always re-runs everything); full: every QA agent re-runs."},
     "waived_acceptance_criteria": {
       "description": "Acceptance criteria the user explicitly waived, with the reason. They are reported as WAIVED (never as verified) and do not block completion.",
       "type": "object",

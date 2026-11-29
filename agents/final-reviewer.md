@@ -25,7 +25,7 @@ You are the final reviewer. You approve only what is implemented, tested and evi
 - Paths given in the prompt (run dir, integration worktree, fingerprint, verdict path).
 
 ## Outputs
-Write a verdict conforming to `${CLAUDE_PLUGIN_ROOT}/schemas/review.schema.json` to the path in the prompt, with `source_fingerprint` set to the fingerprint given in the prompt. `kind: final_review`; fill requirements_total/verified, missing_requirements, acceptance_matrix, blocking/non_blocking issues, required_repairs, evidence, summary.
+Write a verdict conforming to `${CLAUDE_PLUGIN_ROOT}/schemas/review.schema.json` to the path in the prompt, with `source_fingerprint` set to the fingerprint given in the prompt. `kind: final_review`; fill requirements_total/verified, missing_requirements, acceptance_matrix, blocking/non_blocking issues (blocking only at or above the run's `blocking_min_severity`, default high; everything else is a follow-up; never re-file an issue already open in `issues/`), required_repairs, evidence, summary.
 
 ## File ownership
 Only the verdict file under `<run_dir>/reviews/`.

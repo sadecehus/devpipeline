@@ -28,7 +28,7 @@ const TERMINAL = ['COMPLETED', 'CANCELLED', 'FAILED']
 const STOP_STATES = ['BLOCKED', 'NEEDS_HUMAN_REVIEW', 'BUDGET_EXHAUSTED', 'FAILED', 'CANCELLED']
 
 const counters = { agent_calls: 0, operator_calls: 0 }
-let CFG = { max_agent_calls: 80, max_operator_calls: 200, max_parallel_agents: 3, max_task_retries: 2, max_repair_iterations: 5, model_routing: {}, effort_routing: {}, viewports: [] }
+let CFG = { max_agent_calls: 80, max_operator_calls: 200, max_parallel_agents: 3, max_task_retries: 2, max_repair_iterations: 3, blocking_min_severity: 'high', repair_reverification: 'targeted', model_routing: {}, effort_routing: {}, viewports: [] }
 let CTX = null
 let PHASE = 'INITIALIZING'
 let CONFLICTS = []
@@ -368,27 +368,45 @@ async function checks(label, baseline) {
   return st
 }
 
+const FLOOR_NOTE = () => `Only findings of severity ${CFG.blocking_min_severity || 'high'} or above block completion; record lower ones as non-blocking follow-ups. Before filing an issue, read ${P().run_dir}/issues/: if it is already open (even in other words, by another agent), reference its id instead of filing a duplicate.\n`
+
 function qaPrompt(name, fp, mode) {
   const kind = QA_KIND[name]
   const path = `${P().run_dir}/test-reports/${kind}.json`
   return header(`QA-${kind.toUpperCase().replace('_', '-')}`, P().integration, path) + `\n
 You are the independent ${name}. Evaluate the integrated revision in ${P().integration}.
 Report kind: ${kind}. Write the report (schema test-report.schema.json) to ${path} with "source_fingerprint": "${fp}" and "run_id": "${DP.run_id}".
-${mode === 'audit' ? 'AUDIT MODE: read-only — do not create or modify any file outside the run directory; report gaps as issues.\n' : 'You may add tests only in QA test paths (tests/, e2e/, evals/, *.test.*, *.spec.*, playwright.config.*). Never edit production code.\n'}${name === 'browser-qa-engineer' ? `Viewports: ${JSON.stringify(CFG.viewports)}. Start the app per architecture.app_start (or the README) on localhost only. Ensure a test:e2e script runs your Playwright suite.\n` : ''}${name === 'ai-evaluation-engineer' ? `Live model evaluation policy: ${CFG.live_ai_evaluation}. Name live checks "live:<name>"; without credentials+approval mark them NOT_RUN.\n` : ''}Issues: use issue.schema.json with assigned_agent set to the responsible engineer. Return {"status": <report status>, "summary": "..."}.`
+${mode === 'audit' ? 'AUDIT MODE: read-only — do not create or modify any file outside the run directory; report gaps as issues.\n' : 'You may add tests only in QA test paths (tests/, e2e/, evals/, *.test.*, *.spec.*, playwright.config.*). Never edit production code.\n'}${RUNTIME_QA.indexOf(name) >= 0 ? 'You share this worktree with the other QA agents. Stop every server or watcher you start before you return (the next QA agent needs the same ports and output folders); never kill a process you did not start. If a port is still taken, wait or use another free port; do not report a busy port as a test result.\n' : ''}${name === 'browser-qa-engineer' ? `Viewports: ${JSON.stringify(CFG.viewports)}. Start the app per architecture.app_start (or the README) on localhost only. Ensure a test:e2e script runs your Playwright suite.\n` : ''}${name === 'ai-evaluation-engineer' ? `Live model evaluation policy: ${CFG.live_ai_evaluation}. Name live checks "live:<name>"; without credentials+approval mark them NOT_RUN.\n` : ''}${FLOOR_NOTE()}Issues: use issue.schema.json with assigned_agent set to the responsible engineer. Return {"status": <report status>, "summary": "..."}.`
+}
+
+// QA agents that start the app or run the full suites share one worktree: ports (next dev, Playwright webServer) and output
+// folders (test-results/) collide when two of them run at once (INC-019), so at most one of them runs per wave
+const RUNTIME_QA = ['code-qa-engineer', 'browser-qa-engineer', 'performance-engineer']
+
+function qaWaves(agents) {
+  const width = Math.max(1, CFG.max_parallel_agents)
+  const waves = agents.filter(a => RUNTIME_QA.indexOf(a) >= 0).map(a => [a])
+  if (!waves.length) waves.push([])
+  let w = 0
+  for (const a of agents.filter(x => RUNTIME_QA.indexOf(x) < 0)) {
+    while (waves[w].length >= width) { w++; if (w === waves.length) waves.push([]) }
+    waves[w].push(a)
+  }
+  return waves.filter(x => x.length)
 }
 
 async function qaFanout(qaAgents, fp, mode) {
   if (!qaAgents.length) return
-  const width = Math.max(1, CFG.max_parallel_agents)
-  for (let i = 0; i < qaAgents.length; i += width) {
-    const chunk = qaAgents.slice(i, i + width)
-    await parallel(chunk.map(a => () => specialist(a, qaPrompt(a, fp, mode), { label: `qa:${a}`, schema: REPORT_SCHEMA })))
+  for (const wave of qaWaves(qaAgents)) {
+    await parallel(wave.map(a => () => specialist(a, qaPrompt(a, fp, mode), { label: `qa:${a}`, schema: REPORT_SCHEMA })))
   }
   const chk = await mustOp('validate-reports', ['--expect', qaAgents.map(a => `${QA_KIND[a]}:${a}`).join(',')])
   const retry = chk.missing.concat(chk.invalid.map(x => x.agent))
   if (retry.length) {
     log(`re-running QA with missing/invalid reports: ${retry.join(', ')}`)
-    await parallel(retry.map(a => () => specialist(a, qaPrompt(a, fp, mode) + '\nYour previous report was missing or failed schema validation; write a valid report.', { label: `qa-retry:${a}`, schema: REPORT_SCHEMA })))
+    for (const wave of qaWaves(retry)) {
+      await parallel(wave.map(a => () => specialist(a, qaPrompt(a, fp, mode) + '\nYour previous report was missing or failed schema validation; write a valid report.', { label: `qa-retry:${a}`, schema: REPORT_SCHEMA })))
+    }
   }
 }
 
@@ -396,16 +414,20 @@ function reviewPrompt(name, kind, fp) {
   const path = `${P().run_dir}/reviews/${kind}.json`
   return header(`REVIEW-${kind === 'code_review' ? 'CODE' : 'FINAL'}`, P().integration, path) + `\n
 Independent ${kind.replace('_', ' ')} of the integrated revision in ${P().integration} (base revision ${CTX.source.base_revision || 'n/a'}).
-Evidence: check reports, QA reports and issues in ${P().run_dir}/ (test-reports/, issues/, gates/), task results in agent-results/, original request ${P().request}.
-${Object.keys(CFG.waived_acceptance_criteria || {}).length ? `The user explicitly waived these acceptance criteria (do not verify or block on them; keep their honest matrix status, the report shows them as WAIVED): ${JSON.stringify(CFG.waived_acceptance_criteria)}\n` : ''}Write the verdict (schema review.schema.json, "kind": "${kind}") to ${path} with "source_fingerprint": "${fp}". Return {"status": <verdict status>, "summary": "..."}.`
+Evidence: check reports, QA reports and issues in ${P().run_dir}/ (test-reports/, issues/, gates/),${CARRIED.length ? ` (QA reports ${CARRIED.join(', ')} are carried over on purpose: this repair was outside their field and the check runner re-ran every check on this revision; treat them as current)` : ''} task results in agent-results/, original request ${P().request}.
+${Object.keys(CFG.waived_acceptance_criteria || {}).length ? `The user explicitly waived these acceptance criteria (do not verify or block on them; keep their honest matrix status, the report shows them as WAIVED): ${JSON.stringify(CFG.waived_acceptance_criteria)}\n` : ''}${FLOOR_NOTE()}Write the verdict (schema review.schema.json, "kind": "${kind}") to ${path} with "source_fingerprint": "${fp}". Return {"status": <verdict status>, "summary": "..."}.`
 }
 
-async function verification(mode, label) {
+let CARRIED = []  // QA kinds whose last PASS report is kept for this repair (targeted re-verification)
+
+async function verification(mode, label, only) {
   await to('TESTING', label)
   const pre = await checks(`${label}-pre`)
   if (mode !== 'audit' && pre.selected_agents) CTX.selected_agents = pre.selected_agents
   for (const a of pre.added_agents || []) log(`activated ${a}: AI functionality detected in code`)
-  const qa = (CTX.selected_agents || []).filter(a => QA_KIND[a])
+  // `only`: the QA agents the repair plan asked to re-run; an agent activated just now always runs
+  const qa = (CTX.selected_agents || []).filter(a => QA_KIND[a] && (!only || only.indexOf(a) >= 0 || (pre.added_agents || []).indexOf(a) >= 0))
+  if (only) log(`re-verifying with ${qa.join(', ') || 'no QA agent'}${CARRIED.length ? `; kept: ${CARRIED.join(', ')}` : ''}`)
   await qaFanout(qa, pre.prod_fingerprint, mode)
   if (mode !== 'audit') await mustOp('commit-integration', ['--scope', 'qa', '--message', q(`devpipeline(${DP.run_id}): QA tests ${label}`)])
   const post = await checks(`${label}-post`)
@@ -462,7 +484,8 @@ async function repairLoop(gate, mode) {
       tasks = await schedule(tasks, () => true)
       await integrate(`repair-${iteration}`, false)
     }
-    gate = await verification(mode, `repair-${iteration}`)
+    CARRIED = plan.qa_carried_over || []
+    gate = await verification(mode, `repair-${iteration}`, plan.qa_rerun)
   }
   throw new StopRun('NEEDS_HUMAN_REVIEW', 'repair loop guard reached')
 }

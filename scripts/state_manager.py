@@ -317,6 +317,7 @@ def resume_check(project: Path, run_id: str | None = None) -> dict:
                 reset.append(tid)
         if external:
             mm.setdefault("source", {})["external_changes"] = external
+            mm.pop("qa_carried_over", None)  # someone else changed the code: every QA agent re-verifies
     tasks_path = run_dir(project, run_id) / "tasks.json"
     if reset and tasks_path.exists():
         with file_lock(lock_path(project)):

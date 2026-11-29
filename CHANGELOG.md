@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.0 — 2026-11-29
+### Changed: the repair loop converges (istanbul-reels post-mortem, INC-020)
+The project took 9+7 repair iterations over three days. A single "fix the bugs and deploy" prompt then finished the same code. Most of those rounds were spent on findings that should never have blocked, or on re-rolling QA verdicts with no code change.
+- **Only findings of severity high or above block.** The new setting is `blocking_min_severity` (balanced/fast: `high`, strict: `medium`). Lower review and QA findings stay open in the report as follow-ups and are never repaired in a loop. Deterministic check failures (tests, build, lint, scans) always block. In the istanbul-reels run, a favicon 404 (low) and medium review notes each cost a full iteration.
+- **A review that rejects only for follow-ups passes.** The same holds for a QA report that says FAIL while every check in it passed.
+- **QA entries left to the check runner count.** A NOT_RUN or SKIPPED entry (for example code QA leaving e2e to browser QA to avoid port clashes) passes when the deterministic runner executed the same kind on the same revision with exit 0. An entry nobody ran still fails. Replayed on the last istanbul-reels gate, this turns NEEDS_HUMAN_REVIEW into a pass.
+- **At most one re-verification without code changes.** When nothing is left to repair, the loop re-verifies once. A second time it stops with the failing gates, instead of re-running the full QA/review round. The last four istanbul-reels iterations were such re-rolls.
+- **Default repair budget: 3 iterations** (balanced; strict stays 5).
+- **Targeted re-verification** (`repair_reverification`: `targeted`; strict: `full`). After a repair, only the QA agents that are concerned re-run:
+  - an agent whose mandatory gate failed;
+  - an agent whose findings, or findings in its field, are being repaired;
+  - an agent whose field the repair touched (a frontend or design repair re-runs browser QA; an AI repair re-runs AI evaluation);
+  - code QA, when a reviewer-found behaviour or requirement problem is fixed.
+
+  The others keep their last PASS report, marked `carried over` (`QA_CARRIED_OVER` event). The gate accepts it only while the check runner's results are fresh. The runner still re-runs every check on every revision, and an external change makes every agent re-run. A backend fix no longer re-runs browser QA, performance, security and AI evaluation: typically 0–2 QA agents per repair instead of all of them.
+- **Resume no longer invites more loops.** When a run stopped for "no progress" or "no repairable issue", resume warns not to raise `max_repair_iterations`. The skill recommends taking the integration branch and handling the follow-ups separately.
+- Reviewers and QA agents are told the threshold and must reference an issue that is already open instead of filing a duplicate. Final review, code review and browser QA had each filed the same problem.
+
+## 0.1.9 — 2026-11-29
+### Fixed (istanbul-reels R7: every code gate passed, browser_qa and code_qa still failed)
+- **QA agents collided with each other.** Code QA and browser QA ran at the same time in the same integration worktree. Both start the app (Playwright `webServer`, `next dev`) and both write `test-results/`. One got EADDRINUSE on port 3000 or 3100, and the other lost its trace files (ENOENT) when a concurrent vitest run cleared the folder. The deterministic checks on the same revision passed, e2e included. QA agents that start the app or run the full suites (code QA, browser QA, performance) now run one at a time. Security and AI evaluation still run alongside them. Those QA agents are also told to stop every server they start and never to report a busy port as a test result.
+
 ## 0.1.8 — 2026-11-28
 ### Fixed (istanbul-reels: 5 repair iterations, the same 3 blockers every time)
 - **One user decision froze every repair.** Repair tasks depended on the iteration's Software Architect task. When it answered NEEDS_INPUT (AC-004 needs credentials and cost approval), every repair became "dependency failed": the sandbox-probe repair and the accepted CC-R3-001 change never ran in R4 or R5. Repairs now wait for the architect (`after`, ordering only) and still run when it is blocked. Protocol 4.

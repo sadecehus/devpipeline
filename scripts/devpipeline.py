@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -236,7 +237,8 @@ def cmd_prepare(a) -> dict:
 # Gate levels, agents and the profile stay as planned: changing them mid-run would change what "done" means.
 REFRESHABLE = ("max_agent_calls", "max_operator_calls", "max_repair_iterations", "max_task_retries", "max_no_progress_iterations",
                "max_parallel_agents", "max_check_wait_minutes", "max_runtime_minutes", "check_timeout_seconds", "max_output_tokens",
-               "live_ai_evaluation", "auto_accept_assumptions", "model_routing", "effort_routing", "waived_acceptance_criteria")
+               "live_ai_evaluation", "auto_accept_assumptions", "model_routing", "effort_routing", "waived_acceptance_criteria",
+               "blocking_min_severity", "repair_reverification")
 COUNTER_LIMITS = {"agent_calls": "max_agent_calls", "operator_calls": "max_operator_calls"}
 
 
@@ -284,7 +286,13 @@ def cmd_resume(a) -> dict:
     if cleared:
         chk["awaiting_user_cleared"] = cleared
         sm.event(project, chk["run_id"], "AWAITING_USER_CLEARED", detail=", ".join(cleared)[:300])
-    if m["counters"].get("repair_iterations", 0) >= m["config"]["max_repair_iterations"]:
+    reason = str(m.get("stop_reason") or "")
+    if re.search(r"no progress|no repairable issue|re-verification without code changes", reason):
+        chk.setdefault("warnings", []).append(
+            "the run stopped because repairs stopped making progress, not for lack of budget: more iterations would repeat "
+            "the same work. Do not raise max_repair_iterations; take the code from the integration branch and handle the "
+            "remaining findings in a new repair/improve run (or fix the environment/framework cause first)")
+    elif m["counters"].get("repair_iterations", 0) >= m["config"]["max_repair_iterations"]:
         chk.setdefault("warnings", []).append(
             f"repair budget spent ({m['counters']['repair_iterations']}/{m['config']['max_repair_iterations']}): this resume re-verifies "
             "but cannot repair; raise \"max_repair_iterations\" (config.json overrides or --overrides-json) to allow more repairs")
@@ -342,7 +350,7 @@ def op_context(project: Path, run_id: str) -> dict:
     keep = ["profile", "max_parallel_agents", "max_check_wait_minutes", "max_agent_calls", "max_operator_calls", "max_repair_iterations",
             "max_task_retries", "max_no_progress_iterations", "max_output_tokens", "require_plan_approval",
             "auto_accept_assumptions", "live_ai_evaluation", "viewports", "model_routing", "effort_routing",
-            "waived_acceptance_criteria"]
+            "waived_acceptance_criteria", "blocking_min_severity", "repair_reverification"]
     tasks = load_tasks(project, run_id)
     rd = sm.run_dir(project, run_id)
     return {"ok": True, "run_id": run_id, "mode": m["mode"], "project_mode": m["project_mode"], "phase": m["phase"],
@@ -934,6 +942,58 @@ def park_for_user(project: Path, run_id: str, t: dict, reason: str) -> None:
     sm.event(project, run_id, "AWAITING_USER", agent=t["agent"], task_id=t["id"], detail=", ".join(t["issue_ids"])[:300])
 
 
+# a repair by these engineers can change what this QA agent observes; other repairs leave its evidence valid
+QA_DOMAIN = {"browser-qa-engineer": {"frontend-engineer", "ui-ux-designer", "mobile-engineer"},
+             "ai-evaluation-engineer": {"ai-engineer"}}
+NEW_BEHAVIOUR = {"functional", "requirements", "contract", "test"}
+QA_CATEGORIES = {"security-engineer": {"security", "ai_security"}, "browser-qa-engineer": {"visual", "accessibility", "ux"},
+                 "ai-evaluation-engineer": {"ai", "ai_quality", "ai_security"}, "performance-engineer": {"performance"}}
+
+
+def plan_reverification(project: Path, run_id: str, cfg: dict, gate: dict, issues: list[dict], new_tasks: list[dict],
+                        selected: set) -> tuple[list[str], dict]:
+    """Which QA agents re-run after this repair (targeted re-verification, 0.2.0).
+
+    The deterministic check runner re-runs every check on every revision. An agent QA pass re-runs only when its mandatory
+    gate failed, when an issue it raised (or one in its field) is being repaired, or when the repair is in its domain
+    (frontend repair -> browser QA). The others keep their last PASS report, recorded as carried over, and the gate
+    accepts it for this revision. With "repair_reverification": "full" (strict profile) every QA agent re-runs."""
+    qa = sorted(a for a in selected if a in QA_KINDS)
+    rd = sm.run_dir(project, run_id)
+    if cfg.get("repair_reverification", "targeted") == "full":
+        with sm.mutate(project, run_id) as mm:
+            mm["qa_carried_over"] = {}
+        return qa, {}
+    by_kind = {g.get("report_kind"): g for g in cfgmod.gates_config()["gates"] if g.get("report_kind")}
+    status = {g["id"]: g for g in gate["gates"]}
+    repairers = {t["agent"] for t in new_tasks}
+    rerun, carried = [], {}
+    for a in qa:
+        kind = QA_KINDS[a]
+        res = status.get(by_kind.get(kind, {}).get("id"), {})
+        report = rd / "test-reports" / f"{kind}.json"
+        doc = read_json(report) if report.exists() else {}
+        reasons = []
+        if res.get("mandatory") and res.get("status") not in ("PASS", "NOT_APPLICABLE"):
+            reasons.append("gate failed")
+        if any(i.get("source_agent") == a or i.get("category") in QA_CATEGORIES.get(a, set()) for i in issues):
+            reasons.append("repairing its findings")
+        if repairers & QA_DOMAIN.get(a, set()):
+            reasons.append("repair in its domain")
+        if a == "code-qa-engineer" and any(i.get("source_agent") != "pipeline-operator" and i.get("category") in NEW_BEHAVIOUR
+                                           for i in issues):
+            reasons.append("repair changes behaviour that may need new tests")  # runner-found failures are re-proven by the runner
+        if reasons or not doc.get("source_fingerprint"):
+            rerun.append(a)
+        else:
+            carried[kind] = {"agent": a, "fingerprint": doc["source_fingerprint"], "iteration": gate.get("seq")}
+    with sm.mutate(project, run_id) as mm:
+        mm["qa_carried_over"] = carried
+    if carried:
+        sm.event(project, run_id, "QA_CARRIED_OVER", detail=", ".join(sorted(carried))[:300])
+    return rerun, carried
+
+
 def op_plan_repair(project: Path, run_id: str, iteration: int) -> dict:
     m = sm.load_manifest(project, run_id)
     cfg = m["config"]
@@ -990,6 +1050,12 @@ def op_plan_repair(project: Path, run_id: str, iteration: int) -> dict:
             mm["counters"]["no_progress_iterations"] += 1
         return {"ok": True, "stop": True, "status": "NEEDS_HUMAN_REVIEW", "repair_tasks": [],
                 "reason": "no progress: issues unchanged after repeated repairs: " + ", ".join(i["id"] for i in issues)}
+    if not actionable and iteration > 1 and not any(t.get("repair_iteration") == iteration - 1 for t in load_tasks(project, run_id)):
+        # the last iteration was already a re-verification without a code change; another one only re-rolls flaky agent
+        # verdicts and costs a full QA/review round (INC-020: four such rounds at the end of istanbul-reels)
+        return {"ok": True, "stop": True, "status": "NEEDS_HUMAN_REVIEW", "repair_tasks": [],
+                "reason": "no repairable issue after a re-verification without code changes; still failing: "
+                          + "; ".join(f"{g['id']}: {g['reason']}" for g in gate["gates"] if g["id"] in gate["failing_mandatory"])[:900]}
     if not actionable and len(m["gate_results"]) >= 2:
         prev = read_json(rd / m["gate_results"][-2]["path"])
         if sorted(prev.get("failing_mandatory", [])) == sorted(gate["failing_mandatory"]):
@@ -1063,11 +1129,11 @@ def op_plan_repair(project: Path, run_id: str, iteration: int) -> dict:
     with sm.mutate(project, run_id) as mm:
         mm["counters"]["repair_iterations"] = iteration
     sm.event(project, run_id, "REPAIR_STARTED", detail=f"iteration {iteration}: {len(new_tasks)} task(s) for {len(actionable)} issue(s)")
-    qa_rerun = sorted({a for a in selected if a in QA_KINDS})
+    qa_rerun, carried = plan_reverification(project, run_id, cfg, gate, actionable, new_tasks, selected)
     return {"ok": True, "stop": False, "iteration": iteration, "repair_tasks": [compact(t) for t in new_tasks],
             "awaiting_user": [i["id"] for i in waiting],
             "conflicts": chk["conflicts"], "stalled": [i["id"] for i in issues if i["fingerprint"] in stalled_fps],
-            "qa_rerun": qa_rerun,
+            "qa_rerun": qa_rerun, "qa_carried_over": sorted(carried),
             "code_review": "code-reviewer" in selected}
 
 

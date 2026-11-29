@@ -55,7 +55,9 @@ test('2+3. a failing test is routed to the owning engineer and the repair trigge
   assert.ok(repair[0].issue_ids.length >= 1)
   const reports = readdirSync(join(dir, '.devpipeline', 'runs', prep.run_id, 'test-reports'))
   assert.ok(reports.includes('checks-repair-1-post.json'), 'regression checks ran after repair')
-  assert.equal(counts['code-qa'], 2, 'QA re-ran against the repaired revision')
+  // the check runner re-ran every test on the repaired revision; code QA is not repeated for a runner-found failure (0.2.0)
+  assert.equal(counts['code-qa'], 1, 'code QA carried over')
+  assert.match(readFileSync(join(dir, '.devpipeline', 'runs', prep.run_id, 'events.jsonl'), 'utf8'), /QA_CARRIED_OVER/)
   const issue = JSON.parse(readFileSync(join(dir, '.devpipeline', 'runs', prep.run_id, 'issues', repair[0].issue_ids[0] + '.json'), 'utf8'))
   assert.equal(issue.status, 'RESOLVED')
 })
@@ -425,4 +427,29 @@ test('28. field report (bist-bot TASK-004): an agent that returns its result but
   assert.equal(t1.attempt, 1, 'no retry was spent')
   const events = readFileSync(join(dir, '.devpipeline', 'runs', prep.run_id, 'events.jsonl'), 'utf8')
   assert.match(events, /RESULT_SALVAGED/)
+})
+
+test('30. field report (istanbul-reels R7): QA agents that start the app never run at the same time (EADDRINUSE on shared ports)', async () => {
+  const dir = newProject('todo')
+  const prep = prepare(dir)
+  const { fakes } = team({ fullstack: true })
+  const together = []
+  const out = await runWorkflow('build-project.js', prep.workflow_args, fakes, { onConcurrent: s => together.push([...s]) })
+  const runtime = ['QA-CODE-QA', 'QA-BROWSER-QA', 'QA-PERFORMANCE']
+  assert.ok(together.some(s => s.includes('QA-BROWSER-QA')) && together.some(s => s.includes('QA-CODE-QA')), 'both QA agents ran')
+  assert.ok(!together.some(s => s.filter(k => runtime.includes(k)).length > 1), 'two app-starting QA agents overlapped')
+  assert.equal(out.result.final_status, 'COMPLETED', out.result.reason)
+})
+
+test('31. targeted re-verification: a backend repair re-runs code QA, not browser QA (token cost)', async () => {
+  const dir = newProject('todo')
+  const prep = prepare(dir)
+  const { fakes, counts } = team({ fullstack: true, bugFirstAttempt: true })
+  const out = await runWorkflow('build-project.js', prep.workflow_args, fakes)
+  assert.equal(out.result.final_status, 'COMPLETED', out.result.reason)
+  const repairs = tasks(dir, prep.run_id).filter(t => t.kind === 'repair')
+  assert.ok(repairs.length >= 1 && repairs.every(t => t.agent !== 'frontend-engineer'), JSON.stringify(repairs.map(t => t.agent)))
+  assert.equal(counts['browser-qa'], 1, 'browser QA ran once (initial verification only)')
+  const events = readFileSync(join(dir, '.devpipeline', 'runs', prep.run_id, 'events.jsonl'), 'utf8')
+  assert.match(events, /QA_CARRIED_OVER/)
 })

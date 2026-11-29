@@ -228,8 +228,14 @@ def eval_report(g: dict, ctx: Context, open_issues: list[dict]) -> dict:
     errs = validate_named(rep, "test-report.schema.json")
     if errs:
         return {"status": "ERROR", "reason": f"{f.name} violates test-report schema: {errs[0]}"}
+    carried = ""
     if rep.get("source_fingerprint") != ctx.prod_fp:
-        return {"status": "NOT_RUN", "reason": f"{kind} evidence is stale (production code changed after the report)"}
+        keep = (ctx.m.get("qa_carried_over") or {}).get(kind)
+        runner_fresh = bool(ctx.latest_checks) and ctx.latest_checks.get("source_fingerprint") == ctx.code_fp
+        if not (keep and keep.get("fingerprint") == rep.get("source_fingerprint") and runner_fresh):
+            return {"status": "NOT_RUN", "reason": f"{kind} evidence is stale (production code changed after the report)"}
+        # targeted re-verification: the repair did not touch this agent's field and the runner re-ran every check here
+        carried = f"carried over from revision {str(rep['source_fingerprint'])[:8]} (repair outside its field; checks re-run on this revision)"
     if not rep["checks"]:
         return {"status": "ERROR", "reason": f"{kind} report contains no checks (no evidence)"}
     notes, statuses = [], []
@@ -241,6 +247,11 @@ def eval_report(g: dict, ctx: Context, open_issues: list[dict]) -> dict:
         if not ok:
             st = "ERROR"
             notes.append(f"{c['name']}: {why}")
+        elif st in ("NOT_RUN", "SKIPPED") and not c["name"].startswith("live:") and _runner_passed(c, ctx):
+            # left to another agent or to the runner (e.g. code QA leaves e2e to browser QA to avoid port clashes, INC-019/020):
+            # the deterministic runner executed it on this revision with exit 0
+            notes.append(f"{c['name']}: {st} here, executed by the check runner ({_runner_passed(c, ctx)}: exit 0)")
+            continue
         elif st not in ("PASS", "NOT_APPLICABLE") and not (kind == "ai_eval" and c["name"].startswith("live:")):
             notes.append(f"{c['name']}: {st}" + (f" ({str(c['reason'])[:120]})" if c.get("reason") else ""))
         if kind == "ai_eval" and c["name"].startswith("live:") and st in ("NOT_RUN", "BLOCKED", "SKIPPED"):
@@ -272,12 +283,24 @@ def eval_report(g: dict, ctx: Context, open_issues: list[dict]) -> dict:
     if kind == "browser_qa" and not any(c.get("evidence_type") in ("executed", "observed") for c in rep["checks"]):
         statuses.append("ERROR")
         notes.append("browser QA has no executed/observed browser evidence")
-    if rep["status"] != "PASS":
+    waived = _waived(ctx)
+    follow_up_only = bool(rep.get("issues")) and all(_below_floor(i, ctx) or not i.get("blocking", True) or _only_waived(i, waived)
+                                                      for i in rep["issues"])
+    if rep["status"] != "PASS" and not statuses_bad(statuses) and (follow_up_only or not rep.get("issues")) and counted_pass:
+        # every check passed or was proven by the runner; the agent's verdict rests only on follow-up findings
+        notes.append(f"the {kind} report says {rep['status']}, but only because of non-blocking follow-ups (checks all pass)")
+    elif rep["status"] != "PASS":
         statuses.append(rep["status"] if rep["status"] in ("FAIL", "ERROR", "BLOCKED", "SKIPPED", "NOT_RUN") else "FAIL")
         notes.append(f"the {kind} report itself has status {rep['status']}")
     order = ["FAIL", "ERROR", "BLOCKED", "SKIPPED", "NOT_RUN"]
     status = next((s for s in order if s in statuses), "PASS")
+    if carried:
+        notes.insert(0, carried)
     return {"status": status, "reason": "; ".join(dict.fromkeys(notes)) or f"{kind} report PASS", "evidence": [str(f)]}
+
+
+def statuses_bad(statuses: list[str]) -> bool:
+    return any(s in ("FAIL", "ERROR", "BLOCKED", "SKIPPED", "NOT_RUN") for s in statuses)
 
 
 def eval_tasks(ctx: Context, issues: list[dict]) -> dict:
@@ -326,7 +349,36 @@ def eval_review(g: dict, ctx: Context) -> dict:
     waived = _waived(ctx)
     if kind == "final_review" and rv["blocking_issues"] and all(_only_waived(i, waived) for i in rv["blocking_issues"]):
         return {"status": "PASS", "reason": f"{kind}: only user-waived acceptance criteria block ({sorted(waived)})", "evidence": [str(f)]}
+    real = [i for i in rv["blocking_issues"] if not _below_floor(i, ctx) and not (kind == "final_review" and _only_waived(i, waived))]
+    if rv["blocking_issues"] and not real:
+        return {"status": "PASS", "evidence": [str(f)],
+                "reason": f"{kind}: {len(rv['blocking_issues'])} finding(s) below blocking_min_severity "
+                          f"({ctx.cfg.get('blocking_min_severity', 'high')}), reported as follow-ups"}
     return {"status": "FAIL", "reason": f"{kind}: {rv['status']} with {len(rv['blocking_issues'])} blocking issue(s)", "evidence": [str(f)]}
+
+
+SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+
+
+def _below_floor(issue: dict, ctx: Context) -> bool:
+    """An agent's finding below `blocking_min_severity` is a follow-up, not a blocker (INC-020: a favicon 404 and medium
+    review notes kept the repair loop going for days). Deterministic findings (pipeline-operator) are never demoted."""
+    if issue.get("source_agent") == "pipeline-operator":
+        return False
+    floor = SEVERITY_RANK.get(ctx.cfg.get("blocking_min_severity", "high"), 2)
+    return SEVERITY_RANK.get(issue.get("severity"), 1) < floor
+
+
+def _runner_passed(check: dict, ctx: Context) -> str | None:
+    """Name of a deterministic runner check (same revision) that proves what a QA entry left NOT_RUN/SKIPPED, if any."""
+    rep = ctx.latest_checks
+    if not rep or rep.get("source_fingerprint") != ctx.code_fp:
+        return None
+    text = f"{check.get('name', '')} {check.get('kind', '')}".lower()
+    for c in rep.get("checks", []):
+        if c["status"] == "PASS" and c.get("exit_code") == 0 and re.search(rf"(?<![a-z0-9]){re.escape(c['kind'].lower())}(?![a-z0-9])", text):
+            return c["name"]
+    return None
 
 
 def _waived(ctx: Context) -> dict:
@@ -527,6 +579,8 @@ def collect_observations(ctx: Context, gate_results: dict) -> tuple[list[dict], 
     waived = _waived(ctx)
     for o in obs:  # the user waived every criterion this issue is about: it stays visible but no longer blocks
         if o.get("blocking") and _only_waived(o, waived):
+            o["blocking"] = False
+        elif o.get("blocking") and _below_floor(o, ctx):  # a follow-up, listed in the report, never repaired in a loop
             o["blocking"] = False
     return obs, fresh
 

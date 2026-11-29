@@ -4,6 +4,8 @@
   "max_parallel_agents": 3,
   "max_agent_calls": 120,
   "max_repair_iterations": 5,
+  "blocking_min_severity": "medium",
+  "repair_reverification": "full",
   "require_plan_approval": true,
   "auto_accept_assumptions": false,
   "gates": {
