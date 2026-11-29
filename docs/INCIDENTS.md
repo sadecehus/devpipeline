@@ -103,6 +103,14 @@ Also found while diagnosing (same Windows root): `/dev/stdin` request file (`--r
 - **Earlier hang (same run, 0.1.3):** checks ran in one relay call; at 600 s the relay retried and started a *second* concurrent check run (logs restart at 14:44), whose e2e suite competed for port 3100 → INC-006, fixed in 0.1.5 by idempotent detached jobs.
 - **Lesson:** preview the gate on a copy of the run with the current code before every resume; check that every mandatory gate failure has an owner who can fix it.
 
+## INC-021 — bist-bot: a transient git failure ended the run FAILED (0.2.1)
+- **Observed:** run `run-20261127-221735-176ccc` (Windows, 0.1.7) ended FAILED in TESTING: `wait-checks: check job crashed: git add -A -- . :(exclude,glob)**/*.md :(exclude,glob)docs/** failed: ` (empty stderr, job log 0 bytes). The check report had already been written with a valid fingerprint 8 s earlier.
+- **Root cause:** the second `tree_fingerprint` call in `op_run_checks` (`sm.fingerprints`) failed once, right after the e2e check (exit 4, playwright missing). It could not be reproduced: a clean tree, no paths over 260 chars, the same call from a detached process exits 0 with the same tree id. A file still held by a test process is the most likely cause. Two framework faults turned that into a lost run: no retry, and `mustOp('wait-checks')` mapped any job crash to terminal FAILED.
+- **Diagnosis:** read-only, via a remote session: events.jsonl, ops/jobs/*.result.json, the job log, and a temporary-index replay of the exact pathspec in the root and the integration worktree.
+- **Fix:** fingerprint retried 3× with a fresh index; a crashed check job stops BLOCKED (resumable, and resume uses a new job id); git errors carry the exit code.
+- **Tests:** unit `FingerprintRetryTests` (2), integration 32.
+- **Lesson:** an environmental failure in a deterministic step must stop resumable, never FAILED. FAILED is for a run that cannot go on.
+
 ## INC-020 — istanbul-reels: the repair loop never converged (0.2.0)
 - **Observed:** after 0.1.9 the run still ended NEEDS_HUMAN_REVIEW with all 9 repair iterations used (16 over two resumes, about 3 days). The only failing mandatory gate was code_qa: its "e2e (playwright)" entry was NOT_RUN, left to browser QA, and the runner's e2e had passed. The user then finished the project with one prompt ("fix the bugs and deploy").
 - **Root cause (design, not one bug):** (1) every reviewer/QA finding marked blocking blocked, whatever its severity: the favicon 404 (low), medium a11y/flaky-test/build notes, each filed 2 or 3 times by different agents. (2) A QA report's NOT_RUN entry failed its gate even when the runner had proven that kind on the same revision. (3) With no repairable issue the loop kept re-verifying while the failing gate set changed: gates 9 to 12 flipped between browser_qa and code_qa with no code change.

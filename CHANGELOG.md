@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 — 2026-11-29
+### Fixed: a crashed check job no longer ends a run for good (bist-bot, INC-021)
+- The tree fingerprint (`git add -A` into a temporary index) is retried up to 3 times. On Windows it once died with no stderr right after a check run, and the run ended FAILED after the whole check phase.
+- A check job that crashes now stops the run BLOCKED, so `/devpipeline:resume-project` continues it. Before, it stopped FAILED, which cannot be resumed. Resume starts a new check job.
+- git errors now include the exit code (the field report had only `failed: ` with an empty stderr).
+
 ## 0.2.0 — 2026-11-29
 ### Changed: the repair loop converges (istanbul-reels post-mortem, INC-020)
 The project took 9+7 repair iterations over three days. A single "fix the bugs and deploy" prompt then finished the same code. Most of those rounds were spent on findings that should never have blocked, or on re-rolling QA verdicts with no code change.

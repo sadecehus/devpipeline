@@ -2,7 +2,7 @@
 // Run: node --test tests/integration/
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, readdirSync, existsSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, existsSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -452,4 +452,29 @@ test('31. targeted re-verification: a backend repair re-runs code QA, not browse
   assert.equal(counts['browser-qa'], 1, 'browser QA ran once (initial verification only)')
   const events = readFileSync(join(dir, '.devpipeline', 'runs', prep.run_id, 'events.jsonl'), 'utf8')
   assert.match(events, /QA_CARRIED_OVER/)
+})
+
+test('32. field report (bist-bot INC-021): a crashed check job stops the run resumable (BLOCKED), and resume completes', async () => {
+  const dir = newProject()
+  const prep = prepare(dir)
+  const t = team({})
+  let crashed = 0
+  const jobs = join(dir, '.devpipeline', 'runs', prep.run_id, 'ops', 'jobs')
+  // the real check job finishes, then its result is replaced by the crash the helper records (op_run_checks_job)
+  const crash = prompt => {
+    if (crashed || !prompt.includes(' wait-checks ')) return
+    const job = prompt.match(/--job (\S+)/)[1].replace(/['"]/g, '')
+    const result = join(jobs, `${job}.result.json`)
+    for (let i = 0; i < 600 && !existsSync(result); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200)
+    writeFileSync(result, JSON.stringify({ ok: false, error: 'check job crashed: git add -A -- . failed (exit 128): ' }))
+    crashed++
+  }
+  const first = await runWorkflow('build-project.js', prep.workflow_args, t.fakes, { beforeOp: crash })
+  assert.equal(crashed, 1, 'the crash was injected')
+  assert.equal(first.result.final_status, 'BLOCKED', first.result.reason)
+  assert.match(first.result.reason, /did not finish: check job crashed/)
+  const resume = py(['resume', '--project', dir])
+  assert.equal(resume.ok, true, resume.error)
+  const second = await runWorkflow('build-project.js', resume.workflow_args, t.fakes)
+  assert.equal(second.result.final_status, 'COMPLETED', second.result.reason)
 })

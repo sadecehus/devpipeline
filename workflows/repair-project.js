@@ -363,7 +363,11 @@ async function checks(label, baseline) {
   const extra = ['--label', q(label), '--job', job].concat(baseline ? ['--baseline'] : [])
   let st = await mustOp('start-checks', extra)
   const slices = Math.max(2, Math.ceil(((CFG.max_check_wait_minutes || 180) * 60) / 540))
-  for (let i = 0; st.pending && i < slices; i++) st = await mustOp('wait-checks', ['--job', job, '--max-wait', '540'])
+  for (let i = 0; st.pending && i < slices; i++) {
+    st = await op('wait-checks', ['--job', job, '--max-wait', '540'])
+    // a crashed check job (INC-021) is environmental: stop resumable (BLOCKED), never terminal FAILED; resume starts a new job
+    if (st.ok === false) throw new StopRun('BLOCKED', `checks '${label}' did not finish: ${st.error} (resume runs them again)`)
+  }
   if (st.pending) throw new StopRun('BLOCKED', `checks '${label}' still running after ${CFG.max_check_wait_minutes || 180} min (a test runner may be in watch mode or a server never exits); see ${P().run_dir}/ops/jobs/${job}.log`)
   return st
 }

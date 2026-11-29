@@ -5,11 +5,14 @@ import hashlib
 import os
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from .util import DPError
 
 DOC_EXCLUDES = [":(exclude,glob)**/*.md", ":(exclude,glob)docs/**"]
+FINGERPRINT_ATTEMPTS = 3
+FINGERPRINT_RETRY_DELAY = 2.0  # seconds; grows linearly per attempt
 FORBIDDEN = ("push", "reset --hard", "clean -fdx", "clean -fd", "branch -D")
 
 
@@ -20,7 +23,7 @@ def git(cwd: Path, *args: str, check: bool = True, env: dict | None = None) -> s
     proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True,
                           env={**os.environ, **(env or {}), "GIT_TERMINAL_PROMPT": "0"})
     if check and proc.returncode != 0:
-        raise DPError(f"git {joined} failed: {proc.stderr.strip()[:500]}")
+        raise DPError(f"git {joined} failed (exit {proc.returncode}): {proc.stderr.strip()[:500]}")
     return proc
 
 
@@ -79,12 +82,20 @@ def tree_fingerprint(path: Path, include_docs: bool = False, extra_excludes: lis
     evidence (they are covered by the separate documentation gate).
     """
     if is_repo(path):
-        with tempfile.TemporaryDirectory() as tmp:
-            # fresh empty index: stage every non-ignored file, then hash the tree
-            env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
-            spec = ["."] + ([] if include_docs else DOC_EXCLUDES) + pathspec_excludes(extra_excludes or [])
-            git(path, "add", "-A", "--", *spec, env=env)
-            return git(path, "write-tree", env=env).stdout.strip()
+        spec = ["."] + ([] if include_docs else DOC_EXCLUDES) + pathspec_excludes(extra_excludes or [])
+        for attempt in range(FINGERPRINT_ATTEMPTS):
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    # fresh empty index: stage every non-ignored file, then hash the tree
+                    env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+                    git(path, "add", "-A", "--", *spec, env=env)
+                    return git(path, "write-tree", env=env).stdout.strip()
+            except (DPError, OSError):
+                # INC-021: on Windows `git add -A` died once with no stderr right after a check run
+                # (a file still held by a test process). Transient, so retry with a fresh index.
+                if attempt == FINGERPRINT_ATTEMPTS - 1:
+                    raise
+                time.sleep(FINGERPRINT_RETRY_DELAY * (attempt + 1))
     h = hashlib.sha256()
     for f in sorted(p for p in path.rglob("*") if p.is_file()):
         rel = f.relative_to(path).as_posix()

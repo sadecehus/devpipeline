@@ -197,3 +197,49 @@ class ResumeAdviceTests(unittest.TestCase):
         res = cli("resume", "--project", str(f.project), "--run", f.run)
         self.assertTrue(res["ok"], res)
         self.assertTrue(any("Do not raise max_repair_iterations" in w for w in res.get("warnings", [])), res)
+
+
+class FingerprintRetryTests(unittest.TestCase):
+    """INC-021: `git add -A` for the tree fingerprint died once with empty stderr on Windows right after checks."""
+
+    def test_transient_git_add_failure_is_retried(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from dpcore import gitutil
+        from dpcore.util import DPError
+        d = Path(tempfile.mkdtemp())
+        gitutil.git(d, "init", "-q")
+        write(d / "app.py", "x = 1\n")
+        expected = gitutil.tree_fingerprint(d)
+        real, calls = gitutil.git, []
+
+        def flaky(cwd, *args, **kw):
+            if args[:2] == ("add", "-A"):
+                calls.append(args)
+                if len(calls) == 1:
+                    raise DPError("git add -A failed (exit 128): ")
+            return real(cwd, *args, **kw)
+
+        with mock.patch.object(gitutil, "git", flaky), mock.patch.object(gitutil, "FINGERPRINT_RETRY_DELAY", 0):
+            self.assertEqual(gitutil.tree_fingerprint(d), expected)
+        self.assertEqual(len(calls), 2)
+
+    def test_persistent_failure_still_raises_with_exit_code(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from dpcore import gitutil
+        from dpcore.util import DPError
+        d = Path(tempfile.mkdtemp())
+        gitutil.git(d, "init", "-q")
+        real = gitutil.git
+
+        def broken(cwd, *args, **kw):
+            if args[:2] == ("add", "-A"):
+                return real(cwd, "add", "-A", "--", ":(nonsense)x", **kw)  # real git failure
+            return real(cwd, *args, **kw)
+
+        with mock.patch.object(gitutil, "git", broken), mock.patch.object(gitutil, "FINGERPRINT_RETRY_DELAY", 0):
+            with self.assertRaisesRegex(DPError, r"failed \(exit \d+\)"):
+                gitutil.tree_fingerprint(d)
