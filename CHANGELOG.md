@@ -8,6 +8,7 @@
 - The `finish-tasks` summary payload is shorter (240 characters per task). It is only used when an agent wrote no result file.
 - Resume keeps finished work. A task whose agent wrote its result file before the stop is recorded by `finish-tasks` on resume. Before, it was reset and the agent redid it from scratch. `resume` lists these tasks in `finish_tasks`.
 - `resume` reopens a run that a 0.2.1-or-older engine ended FAILED on a DevPipeline step, such as `finish-tasks: invalid base64 JSON payload`. The run goes back to BLOCKED (`RUN_REOPENED` event, `reopened: true`). Project verdicts stay terminal.
+- `status` reports `reopenable` for such a run, and `/devpipeline:resume-project` resumes it instead of refusing every FAILED run.
 
 ## 0.2.1 — 2026-11-29
 ### Fixed: a crashed check job no longer ends a run for good (bist-bot, INC-021)

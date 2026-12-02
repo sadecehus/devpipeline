@@ -428,6 +428,7 @@ def status(project: Path, run_id: str | None = None) -> dict:
             "open_blocking_issues": open_blocking, "quality_gate": gate_detail,
             "gate_passed": bool(gate and read_json(run_dir(project, run_id) / gate["path"]).get("passed")),
             "stop_reason": m.get("stop_reason"),
+            "reopenable": m["phase"] == "FAILED" and framework_failure(m.get("stop_reason") or ""),
             "usage_note": "Token/cost usage is not observable; agent and operator call counters are exact.",
             "report": str(run_dir(project, run_id) / "final-report.md")}
 

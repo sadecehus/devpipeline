@@ -43,6 +43,7 @@ class ReopenAndFinishTests(unittest.TestCase):
     def test_framework_failure_reopens_as_blocked(self):
         project, run = self._failed_run("finish-tasks: invalid base64 JSON payload: Invalid base64-encoded string: "
                                         "number of data characters (2313) cannot be 1 more than a multiple of 4")
+        self.assertTrue(sm.status(project, run)["reopenable"])
         res = sm.resume_check(project, run)
         self.assertTrue(res["ok"], res)
         self.assertTrue(res["reopened"])
@@ -50,6 +51,7 @@ class ReopenAndFinishTests(unittest.TestCase):
 
     def test_project_verdicts_stay_terminal(self):
         project, run = self._failed_run("tasks not completed: TASK-003=FAILED")
+        self.assertFalse(sm.status(project, run)["reopenable"])
         res = sm.resume_check(project, run)
         self.assertFalse(res["ok"])
         self.assertEqual(sm.load_manifest(project, run)["phase"], "FAILED")

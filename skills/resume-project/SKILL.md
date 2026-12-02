@@ -14,14 +14,14 @@ User input: $ARGUMENTS
 1. Project directory = `--dir` or cwd. Check the current state first:
    `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/devpipeline.py" status --project "<dir>" [--run <RUN_ID>]`
 2. If the phase is `AWAITING_APPROVAL`: show the pending questions or plan (from `stop_reason`, `.devpipeline/requirements.json` `blocking_questions`, or the plan in `.devpipeline/tasks.json`). If the user's input does not already answer/approve them, ask (AskUserQuestion). Compose one approval note, e.g. `Q-1: EUR; Q-2: no SSO; plan approved`.
-3. If the phase is terminal (`COMPLETED`, `CANCELLED`, `FAILED`), do not resume. If it FAILED before development started but planning finished, suggest `/devpipeline:build-project --dir <dir> --reuse-plan` (keeps the validated plan); otherwise suggest a new improve/repair run.
+3. If the phase is `FAILED` and status says `"reopenable": true`, the run failed on a DevPipeline step (e.g. `finish-tasks: invalid base64 JSON payload`), not on the project: tell the user and continue with step 5 — resume reopens it as BLOCKED (`reopened: true`) and keeps the finished work. Otherwise, if the phase is terminal (`COMPLETED`, `CANCELLED`, `FAILED`), do not resume. If it FAILED before development started but planning finished, suggest `/devpipeline:build-project --dir <dir> --reuse-plan` (keeps the validated plan); otherwise suggest a new improve/repair run.
 4. For BLOCKED / NEEDS_HUMAN_REVIEW / BUDGET_EXHAUSTED: show `stop_reason` and the remaining follow-ups (non-blocking findings do not need a resume). Resuming only helps if the blocker was resolved (credentials provided, environment fixed, limits raised in `.devpipeline/config.json` `overrides`). Ask the user to confirm the blocker is resolved.
 5. **Validate and prepare the resume**:
    ```bash
    python3 "${CLAUDE_PLUGIN_ROOT}/scripts/devpipeline.py" resume --project "<dir>" [--run <RUN_ID>] [--approve-note "<note>"] [--retry-failed] [--overrides-json '<json>']
    ```
    Add `--retry-failed` when tasks are FAILED/BLOCKED and the user wants them attempted again (ask first). Each retried task gets a fresh bounded retry budget, and its previous attempts stay on `devpipeline/<run>/<TASK>-attemptN` branches; the agent is told to reuse that work.
-   It checks project identity, detects external changes to the integration worktree, resets interrupted RUNNING tasks to PENDING, marks stale reports and returns `workflow_script` + `workflow_args`. If `ok` is false, show `error`/`problems` and stop. Report `external_changes` to the user before continuing.
+   It checks project identity, detects external changes to the integration worktree, resets interrupted RUNNING tasks to PENDING (tasks whose agent already wrote its result file are listed in `finish_tasks` and recorded by the workflow instead of redone), marks stale reports and returns `workflow_script` + `workflow_args`. If `ok` is false, show `error`/`problems` and stop. Report `external_changes` to the user before continuing.
 6. **Relaunch** with the Workflow tool: `scriptPath` = `workflow_script`, `args` = `workflow_args`. Completed steps (analysis, planning, finished tasks) are skipped; stale evidence is re-generated.
 7. Report the outcome from the run's final-report.md.
 
