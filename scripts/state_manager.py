@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import uuid
 from contextlib import contextmanager
@@ -282,6 +283,19 @@ def latest_run(project: Path) -> str | None:
     return st.get("current_run_id")
 
 
+# helper steps whose failure the workflow (before 0.2.2) reported as `<step>: <error>` and turned into FAILED
+_HELPER_STEPS = ("context", "transition", "validate-requirements", "validate-plan", "baseline", "start-tasks", "finish-tasks",
+                 "verify-merge", "integration-status", "run-checks", "start-checks", "wait-checks", "commit-integration",
+                 "validate-reports", "gate", "plan-repair", "select-audit", "import-findings")
+
+
+def framework_failure(reason: str) -> bool:
+    """True when a FAILED run stopped on a DevPipeline-internal step error rather than on the project's own outcome."""
+    r = str(reason or "")
+    return bool(re.match(r"(%s): " % "|".join(map(re.escape, _HELPER_STEPS)), r)) or r.startswith("unexpected workflow error") \
+        or "invalid base64 JSON payload" in r
+
+
 def resume_check(project: Path, run_id: str | None = None) -> dict:
     """Validate that an interrupted run can resume and prepare its state."""
     project = Path(project).resolve()
@@ -291,8 +305,19 @@ def resume_check(project: Path, run_id: str | None = None) -> dict:
         raise DPError("no run to resume")
     m = load_manifest(project, run_id)
     problems: list[str] = []
+    reopened = False
     if m.get("project_id") != pcfg["project_id"]:
         problems.append("project identity mismatch (manifest belongs to another project)")
+    elif m["phase"] == "FAILED" and framework_failure(m.get("stop_reason") or m.get("final_reason") or ""):
+        # INC-022: engines before 0.2.2 ended a run FAILED when a DevPipeline helper step itself failed (a mis-copied
+        # relay payload). Nothing was wrong with the project's work, so such a run reopens as BLOCKED.
+        with mutate(project, run_id) as mm:
+            mm["phase_history"].append({"from": "FAILED", "to": "BLOCKED", "at": now_iso(),
+                                        "reason": "reopened by resume: the failure was inside DevPipeline"})
+            mm["phase"] = mm["final_status"] = "BLOCKED"
+        event(project, run_id, "RUN_REOPENED", phase="BLOCKED", detail=str(m.get("stop_reason") or "")[:300])
+        m = load_manifest(project, run_id)
+        reopened = True
     if m["phase"] in cfgmod.state_machine()["terminal"]:
         problems.append(f"run already terminal ({m['phase']})")
     src = m.get("source", {})
@@ -309,16 +334,25 @@ def resume_check(project: Path, run_id: str | None = None) -> dict:
     if problems:
         return {"ok": False, "run_id": run_id, "phase": m["phase"], "problems": problems, "external_changes": external,
                 "reset_tasks": [], "stale_reports": [], "completed_steps": m.get("completed_steps", []), "mode": m["mode"]}
-    reset = []
+    reset, finishable = [], []
+    tasks_path = run_dir(project, run_id) / "tasks.json"
+    task_list = read_json(tasks_path).get("tasks", []) if tasks_path.exists() else []
     with mutate(project, run_id) as mm:
         for tid, t in mm["tasks"].items():
             if t["status"] == "RUNNING":
+                # the agent finished (result file written) but the run stopped before finish-tasks recorded it: keep its
+                # work in the task worktree; the workflow finishes it on resume instead of redoing it (INC-022)
+                full = next((x for x in task_list if x.get("id") == tid), {})
+                wtp = full.get("worktree")
+                if mm.get("isolation") == "worktree" and wtp and Path(wtp).is_dir() and Path(wtp).resolve() != project \
+                        and (run_dir(project, run_id) / "agent-results" / f"{tid}.json").is_file():
+                    finishable.append(tid)
+                    continue
                 t["status"] = "PENDING"
                 reset.append(tid)
         if external:
             mm.setdefault("source", {})["external_changes"] = external
             mm.pop("qa_carried_over", None)  # someone else changed the code: every QA agent re-verifies
-    tasks_path = run_dir(project, run_id) / "tasks.json"
     if reset and tasks_path.exists():
         with file_lock(lock_path(project)):
             td = read_json(tasks_path)
@@ -327,9 +361,10 @@ def resume_check(project: Path, run_id: str | None = None) -> dict:
                     t["status"] = "PENDING"
             atomic_write_json(tasks_path, td)
     stale = _mark_stale_reports(project, run_id)
-    event(project, run_id, "RESUME_CHECKED", phase=m["phase"], detail=f"reset={reset} external={external} stale={len(stale)}")
-    return {"ok": not problems, "run_id": run_id, "phase": m["phase"], "problems": problems,
-            "external_changes": external, "reset_tasks": reset, "stale_reports": stale,
+    event(project, run_id, "RESUME_CHECKED", phase=m["phase"],
+          detail=f"reset={reset} finish={finishable} external={external} stale={len(stale)}")
+    return {"ok": not problems, "run_id": run_id, "phase": m["phase"], "problems": problems, "reopened": reopened,
+            "external_changes": external, "reset_tasks": reset, "finish_tasks": finishable, "stale_reports": stale,
             "completed_steps": m.get("completed_steps", []), "mode": m["mode"]}
 
 

@@ -68,6 +68,9 @@ export async function runWorkflow(file, args, fakes, options = {}) {
     calls.push({ name, label: opts.label, phase: opts.phase, model: opts.model })
     if (name === 'pipeline-operator') {
       if (options.beforeOp) options.beforeOp(prompt)
+      if (options.killBeforeOp && prompt.includes(` ${options.killBeforeOp} `)) { state.killed = true; throw new Killed('killed before ' + options.killBeforeOp) }
+      // a relay that mis-copies the command it runs (INC-022): rewriteCommand(prompt) returns the command actually executed
+      if (options.rewriteCommand) prompt = options.rewriteCommand(prompt, opts)
       const res = runOperatorCommand(prompt)
       if (options.haikuMiscopies && prompt.includes(` ${options.haikuMiscopies} `) && opts.model === 'haiku') {
         // reproduces the field report: the same model makes the same copying mistake on every retry

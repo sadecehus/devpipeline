@@ -478,3 +478,53 @@ test('32. field report (bist-bot INC-021): a crashed check job stops the run res
   const second = await runWorkflow('build-project.js', resume.workflow_args, t.fakes)
   assert.equal(second.result.final_status, 'COMPLETED', second.result.reason)
 })
+
+test('33. field report (Şehri Seyret INC-022): a mis-copied base64 payload is retried, never ends the run', async () => {
+  const dir = newProject()
+  const prep = prepare(dir)
+  const t = team({})
+  let damaged = 0
+  // the first finish-tasks call loses one character of its payload, as the Haiku relay did in the field
+  const rewrite = prompt => {
+    if (damaged || !prompt.includes(' finish-tasks ')) return prompt
+    damaged++
+    return prompt.replace(/(--returned-b64 \S{20})\S/, '$1')
+  }
+  const out = await runWorkflow('build-project.js', prep.workflow_args, t.fakes, { rewriteCommand: rewrite })
+  assert.equal(damaged, 1, 'the payload was damaged once')
+  assert.equal(out.result.final_status, 'COMPLETED', out.result.reason)
+  assert.ok(out.logs.some(l => /copied the finish-tasks command inexactly/.test(l)), out.logs.join('\n'))
+})
+
+test('34. INC-022: a stop between the agents finishing and finish-tasks keeps their work; resume records it', async () => {
+  const dir = newProject()
+  const prep = prepare(dir)
+  const t = team({ twoWaves: true })
+  const first = await runWorkflow('build-project.js', prep.workflow_args, t.fakes, { killBeforeOp: 'finish-tasks' })
+  assert.ok(first.result.finalize_error, 'session died before finalize')
+  assert.equal(tasks(dir, prep.run_id).find(x => x.id === 'TASK-001').status, 'RUNNING')
+  const resume = py(['resume', '--project', dir])
+  assert.equal(resume.ok, true, resume.error)
+  assert.deepEqual(resume.finish_tasks, ['TASK-001'])
+  const second = await runWorkflow('build-project.js', resume.workflow_args, t.fakes)
+  assert.equal(second.result.final_status, 'COMPLETED', second.result.reason)
+  assert.equal(t.counts['backend-engineer:TASK-001'], 1, 'TASK-001 was finished, not redone')
+})
+
+test('35. INC-022: a run that FAILED on a DevPipeline step (engines < 0.2.2) reopens on resume', async () => {
+  const dir = newProject()
+  const prep = prepare(dir)
+  const t = team({ twoWaves: true })
+  const first = await runWorkflow('build-project.js', prep.workflow_args, t.fakes, { killBeforeOp: 'finish-tasks' })
+  assert.ok(first.result.finalize_error)
+  // what a 0.2.1 engine recorded: mustOp mapped the helper error to terminal FAILED
+  py(['transition', '--project', dir, '--run', prep.run_id, '--to', 'FAILED', '--reason',
+    'finish-tasks: invalid base64 JSON payload: Invalid base64-encoded string: number of data characters (2313) cannot be 1 more than a multiple of 4'])
+  assert.equal(manifest(dir, prep.run_id).phase, 'FAILED')
+  const resume = py(['resume', '--project', dir])
+  assert.equal(resume.ok, true, resume.error)
+  assert.equal(resume.reopened, true)
+  const second = await runWorkflow('build-project.js', resume.workflow_args, t.fakes)
+  assert.equal(second.result.final_status, 'COMPLETED', second.result.reason)
+  assert.equal(t.counts['backend-engineer:TASK-001'], 1)
+})

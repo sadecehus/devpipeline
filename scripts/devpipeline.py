@@ -38,7 +38,7 @@ from dpcore import issues as issuemod  # noqa: E402
 from dpcore.dag import blocked_by_failure, path_owned  # noqa: E402
 from dpcore.jsonschema_lite import validate_named  # noqa: E402
 from dpcore.selection import detect_features, merge_features, select_agents  # noqa: E402
-from dpcore.util import (DPError, atomic_write_json, atomic_write_text, decode_b64_json, emit, emit_line, file_lock,  # noqa: E402
+from dpcore.util import (DPError, InputCorrupt, atomic_write_json, atomic_write_text, decode_b64_json, emit, emit_line, file_lock,  # noqa: E402
                          now_iso, read_json, relay_text, write_stdout)
 import quality_gate  # noqa: E402
 import report_generator  # noqa: E402
@@ -50,7 +50,7 @@ import worktree_manager as wm  # noqa: E402
 QA_KINDS = cfgmod.qa_kinds()
 # Bump when the JSON contract between workflows/*.js and these helpers changes. The plugin is read
 # from its folder, so helpers can be newer than a workflow that is already running.
-PROTOCOL = 4  # single source: config/agent-registry.json report_kind
+PROTOCOL = 5  # single source: config/agent-registry.json report_kind
 DOC_SCOPE = ["*.md", "**/*.md", "docs/", ".env.example", "LICENSE"]
 PLANNING_FILES = ["requirements.json", "PRD.md", "architecture.json", "ARCHITECTURE.md", "tasks.json", "adr/", "contracts/",
                   "acceptance-matrix.md", "contract-changes.json"]
@@ -1315,7 +1315,9 @@ def main(argv: list[str]) -> int:
             if cache.exists():  # a relay retry: return the recorded result, never execute an operation twice
                 write_stdout(cache.read_text().strip())
                 return 0
+        # payloads are decoded before anything changes: a mis-copied command (INC-022) executes nothing and is retried
         seen = decode_b64_json(a.counters_b64, {}) if a.command != "transition" else {}
+        returned = decode_b64_json(a.returned_b64, {}) if a.command == "finish-tasks" else {}
         with sm.mutate(project, a.run) as mm:
             mm["counters"]["operator_calls"] += 1
             for k, v in seen.items():
@@ -1328,7 +1330,7 @@ def main(argv: list[str]) -> int:
             "validate-plan": lambda: op_validate_plan(project, a.run),
             "baseline": lambda: op_baseline(project, a.run),
             "start-tasks": lambda: op_start_tasks(project, a.run, ids),
-            "finish-tasks": lambda: op_finish_tasks(project, a.run, ids, decode_b64_json(a.returned_b64, {})),
+            "finish-tasks": lambda: op_finish_tasks(project, a.run, ids, returned),
             "verify-merge": lambda: op_verify_merge(project, a.run, ids),
             "integration-status": lambda: op_integration_status(project, a.run),
             "run-checks": lambda: op_run_checks(project, a.run, a.label, a.only),
@@ -1352,6 +1354,8 @@ def main(argv: list[str]) -> int:
             atomic_write_text(cache, line + "\n")
         write_stdout(line)
         return 0
+    except InputCorrupt as exc:
+        return emit({"ok": False, "input_corrupt": True, "error": str(exc)}, 1)
     except DPError as exc:
         return emit({"ok": False, "error": str(exc)}, 1)
 

@@ -47,7 +47,7 @@ function utf8Bytes(str) {
   return out
 }
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-function b64json(value) {
+function b64raw(value) {
   const bytes = utf8Bytes(JSON.stringify(value))
   let s = ''
   for (let i = 0; i < bytes.length; i += 3) {
@@ -56,6 +56,8 @@ function b64json(value) {
   }
   return s
 }
+// payloads travel inside the relayed command line; the checksum prefix lets the helper reject a mis-copied one (INC-022)
+function b64json(value) { const s = b64raw(value); return fnv1a32(s) + '.' + s }
 function asciiJsonString(str) {
   return JSON.stringify(str).replace(/[\u007f-￿]/g, ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'))
 }
@@ -83,7 +85,7 @@ function q(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'" }
 // ------------------------------------------------------------ operator ----
 const OP_SCHEMA = { type: 'object', required: ['exit_code', 'output'], properties: { exit_code: { type: 'integer' }, output: { type: 'object' } } }
 
-const PROTOCOL = 4  // must equal PROTOCOL in scripts/devpipeline.py
+const PROTOCOL = 5  // must equal PROTOCOL in scripts/devpipeline.py
 let OP_SEQ = 0
 async function op(cmd, extra) {
   OP_SEQ++
@@ -94,12 +96,15 @@ async function op(cmd, extra) {
   const parts = base.concat(extra || [])
   const command = parts.join(' ')
   let lastRelayed = null
+  let corrupt = 0
   for (let attempt = 1; attempt <= 3; attempt++) {
     if (counters.operator_calls >= CFG.max_operator_calls) throw new StopRun('BUDGET_EXHAUSTED', `operator call limit (${CFG.max_operator_calls}) reached`)
     counters.operator_calls++
     let r = null
     try {
-      const retryNote = attempt > 1 ? '\nYour previous relay of this output was rejected because a value differed from the printed JSON. Copy every value character by character; in lists, do not assume entries repeat the previous entry.' : ''
+      const retryNote = attempt === 1 ? '' : corrupt
+        ? '\nYour previous run of this command was rejected: the command you executed differed from the one below (a long argument was not copied exactly). Pass the command to Bash exactly as written, character by character; do not retype or shorten any argument.'
+        : '\nYour previous relay of this output was rejected because a value differed from the printed JSON. Copy every value character by character; in lists, do not assume entries repeat the previous entry.'
       r = await agent(`Run this DevPipeline helper exactly once and relay its JSON.${retryNote}\n<command>${command}</command>`,
         { agentType: PFX + 'pipeline-operator', label: `op:${cmd}`, phase: PHASE, schema: OP_SCHEMA, model: attempt < 3 ? 'haiku' : 'sonnet', effort: 'low' })
     } catch (e) {
@@ -108,15 +113,22 @@ async function op(cmd, extra) {
     }
     if (r && checksumOk(r.output)) {
       if (r.output.protocol_mismatch) throw new StopRun('BLOCKED', r.output.error)
+      if (r.output.input_corrupt) {  // the relay damaged the command: the helper executed nothing, so retrying is safe
+        corrupt++
+        log(`operator copied the ${cmd} command inexactly (attempt ${attempt}): ${r.output.error}; retrying`)
+        continue
+      }
       return r.output
     }
     if (r && r.output) lastRelayed = r.output
+    corrupt = 0
     log(`operator relay for ${cmd} failed integrity check (attempt ${attempt}); retrying`)
   }
+  if (corrupt) throw new StopRun('BLOCKED', `the operator could not copy the '${cmd}' command exactly (${corrupt} attempts; nothing was executed). Run /devpipeline:resume-project to continue`)
   let where = ''
   if (lastRelayed) {  // best effort: store a diff between the true output and what was relayed
     try {
-      const d = await agent(`Run this DevPipeline helper exactly once and relay its JSON.\n<command>${['python3', q(DP.plugin_root + '/scripts/devpipeline.py'), 'relay-failure', '--project', q(DP.project_dir), '--run', q(DP.run_id), '--op-key', key, '--relayed-b64', b64json(lastRelayed).slice(0, 12000)].join(' ')}</command>`,
+      const d = await agent(`Run this DevPipeline helper exactly once and relay its JSON.\n<command>${['python3', q(DP.plugin_root + '/scripts/devpipeline.py'), 'relay-failure', '--project', q(DP.project_dir), '--run', q(DP.run_id), '--op-key', key, '--relayed-b64', b64raw(lastRelayed).slice(0, 12000)].join(' ')}</command>`,
         { agentType: PFX + 'pipeline-operator', label: `op:relay-failure`, phase: PHASE, schema: OP_SCHEMA, model: 'haiku', effort: 'low' })
       if (d && d.output && d.output.diagnostics) where = `; diagnostics: ${d.output.diagnostics}`
     } catch (e) { /* diagnostics are optional */ }
@@ -128,7 +140,8 @@ async function op(cmd, extra) {
 async function mustOp(cmd, extra) {
   const out = await op(cmd, extra)
   if (out.ok === false && out.protocol_mismatch) throw new StopRun('BLOCKED', out.error)
-  if (out.ok === false) throw new StopRun('FAILED', `${cmd}: ${out.error}`)
+  // a failing helper step is a DevPipeline-side problem, not the project's verdict: stop resumable (INC-021/022)
+  if (out.ok === false) throw new StopRun('BLOCKED', `${cmd}: ${out.error} (DevPipeline step failed; /devpipeline:resume-project retries it)`)
   return out
 }
 
@@ -313,6 +326,15 @@ function applyUpdates(tasks, updates) {
 
 async function schedule(tasks, filter) {
   const limit = CTX.isolation === 'worktree' ? Math.max(1, CFG.max_parallel_agents) : 1
+  // resumed after a stop between the agents' finish and finish-tasks: record the finished work instead of redoing it (INC-022)
+  const leftover = tasks.filter(t => filter(t) && t.status === 'RUNNING').map(t => t.id)
+  if (leftover.length) {
+    log(`finishing tasks whose agents completed before the stop: ${leftover.join(', ')}`)
+    const fin = await mustOp('finish-tasks', ['--tasks', leftover.join(',')])
+    for (const r of fin.results) if (r.status !== 'COMPLETED') log(`${r.id}: ${r.status}${r.retry ? ' (will retry)' : ''} ${r.errors.join('; ')}`)
+    tasks = applyUpdates(tasks, fin.updates)
+    if (fin.conflicts && fin.conflicts.length) tasks = applyUpdates(tasks, (await resolveConflicts(fin.conflicts)).updates)
+  }
   for (let guard = 0; guard < 200; guard++) {
     const pending = tasks.filter(t => filter(t) && t.status === 'PENDING')
     if (!pending.length) break
@@ -322,9 +344,9 @@ async function schedule(tasks, filter) {
     log(`wave: ${ready.join(', ')}`)
     const results = await parallel(st.started.map(s => () => specialist(s.agent, taskPrompt(s), { label: s.task_id })))
     // status + summary let the coordinator recover a task whose agent finished but did not write its result file
-    // (summary kept short: the whole command line must stay below the Windows 32 KB limit)
+    // (summary kept short: the relay copies it inside the command line, and a long payload gets mis-copied — INC-022)
     const returned = {}
-    st.started.forEach((s, i) => { returned[s.task_id] = results[i] ? { status: results[i].status, summary: String(results[i].summary || '').slice(0, 600) } : null })
+    st.started.forEach((s, i) => { returned[s.task_id] = results[i] ? { status: results[i].status, summary: String(results[i].summary || '').slice(0, 240) } : null })
     let fin = await mustOp('finish-tasks', ['--tasks', ready.join(','), '--returned-b64', b64json(returned)])
     for (const r of fin.results) if (r.status !== 'COMPLETED') log(`${r.id}: ${r.status}${r.retry ? ' (will retry)' : ''} ${r.errors.join('; ')}`)
     tasks = applyUpdates(tasks, fin.updates)
@@ -552,7 +574,7 @@ async function runPipeline(mode) {
         }
         await to('DEVELOPING', 'implementation')
         tasks = await schedule(tasks, () => true)
-      } else if (tasks.some(t => t.status === 'PENDING')) {
+      } else if (tasks.some(t => t.status === 'PENDING' || t.status === 'RUNNING')) {
         // resumed after an interruption (e.g. during a repair iteration): finish the pending tasks first
         await to(tasks.some(t => t.kind === 'repair' && t.status === 'PENDING') ? 'REPAIRING' : 'DEVELOPING', 'resume pending tasks')
         tasks = await schedule(tasks, () => true)

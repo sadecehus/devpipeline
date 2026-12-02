@@ -18,6 +18,12 @@ class DPError(Exception):
     """Expected, user-facing failure. CLI prints {"ok": false, "error": ...}."""
 
 
+class InputCorrupt(DPError):
+    """A payload in the command line was damaged in transit (the relay mis-copied the command).
+
+    Nothing was executed; the workflow retries the relay call (INC-022)."""
+
+
 def now_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -171,13 +177,22 @@ def relay_text(value, limit: int = 240):
 
 
 def decode_b64_json(value: str | None, default: Any = None) -> Any:
+    """Decode a workflow payload: `<fnv1a32>.<base64>` (protocol >= 5) or bare base64 (older engines).
+
+    The checksum covers the base64 text, so any character the relay dropped, added or changed is caught
+    before the payload is used, even when the damaged text still decodes."""
     if not value:
         return default
+    value = value.strip()
+    if "." in value:
+        want, value = value.split(".", 1)
+        if fnv1a32(value) != want.lower():
+            raise InputCorrupt(f"payload checksum mismatch ({len(value)} base64 characters): the command was not copied exactly")
     try:
         raw = base64.b64decode(value.encode("ascii"), validate=True).decode("utf-8")
         return json.loads(raw)
     except Exception as exc:  # noqa: BLE001 - surface as DPError
-        raise DPError(f"invalid base64 JSON payload: {exc}") from exc
+        raise InputCorrupt(f"invalid base64 JSON payload: {exc}") from exc
 
 
 def rel_posix(path: Path, base: Path) -> str:

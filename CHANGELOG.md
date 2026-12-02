@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.2 — 2026-12-02
+### Fixed: a mis-copied relay command no longer ends a run for good (Şehri Seyret, INC-022)
+- The workflow sends data to the helpers inside the command line (`--returned-b64`, `--counters-b64`), and the Haiku relay has to copy that command into Bash. In the field it dropped one character of a 2,313-character payload. `finish-tasks` rejected it and the run ended FAILED in the middle of development.
+- Payloads now carry a checksum (`<fnv1a32>.<base64>`, protocol 5). A command copied inexactly is rejected as `input_corrupt` before anything runs, and the workflow retries the relay call (the third try uses Sonnet). If all three tries fail, the run stops BLOCKED, so it can be resumed.
+- Any failed DevPipeline helper step now stops the run BLOCKED instead of FAILED. FAILED stays for a project outcome the run cannot recover from.
+- The `finish-tasks` summary payload is shorter (240 characters per task). It is only used when an agent wrote no result file.
+- Resume keeps finished work. A task whose agent wrote its result file before the stop is recorded by `finish-tasks` on resume. Before, it was reset and the agent redid it from scratch. `resume` lists these tasks in `finish_tasks`.
+- `resume` reopens a run that a 0.2.1-or-older engine ended FAILED on a DevPipeline step, such as `finish-tasks: invalid base64 JSON payload`. The run goes back to BLOCKED (`RUN_REOPENED` event, `reopened: true`). Project verdicts stay terminal.
+
 ## 0.2.1 — 2026-11-29
 ### Fixed: a crashed check job no longer ends a run for good (bist-bot, INC-021)
 - The tree fingerprint (`git add -A` into a temporary index) is retried up to 3 times. On Windows it once died with no stderr right after a check run, and the run ended FAILED after the whole check phase.
